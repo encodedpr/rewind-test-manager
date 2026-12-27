@@ -16,8 +16,8 @@ from urllib.parse import unquote
 from . import run_index, worker_view
 from .config import results_dir
 from .live import BatchProgress
-from .history import _local, visible_parts
-from .html_report import PRODUCT, WORDMARK, _page, batch_links
+from .history import _local, outcome_changes, visible_parts
+from .html_report import PRODUCT, WORDMARK, _markdown, _page, _summary, batch_links, case_groups, guest_summary
 
 
 _RUN = r"run-[a-zA-Z0-9_-]+"
@@ -48,13 +48,65 @@ def _legacy_batch(folder, prefix):
     return prefix
 
 
-def _legacy_progress(folder):
-    # The original runner keeps writing its own HTML until the batch ends.
+def _read_json(path):
+    try:
+        if _local(path):
+            return json.loads(path.read_text(encoding="utf8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _guest_comparison(folder, data):
+    previous = (data.get("comparison") or {}).get("previous", "")
+    if not re.fullmatch(_RUN, previous):
+        return
+    try:
+        prior = _read_json(_directory(folder.parent, previous) / "summary.json")
+    except OSError:
+        return
+    if prior:
+        def outcomes(report):
+            return {(r["target"], r["nodeid"]): r["outcome"] for r in report["cases"] if r["target"] != "host"}
+        before, after = outcomes(prior), outcomes(data)
+        if before.keys() == after.keys():
+            return outcome_changes(previous, before, after)
+
+
+def _site_report(folder, name):
+    data = _read_json(folder / "summary.json")
+    if not data or not data.get("cases"):
+        return
+    if name.startswith("part-"):
+        if any(p["page"] == name and p["target"] == "host" for p in data.get("runs", [])):
+            raise FileNotFoundError
+        return
+    site = guest_summary(data)
+    if site is None:
+        raise FileNotFoundError
+    if site is data:
+        return
+    if data.get("runs"):
+        site["runs"] = [part for _, part, _ in visible_parts(data) if part["target"] != "host"]
+    if data.get("sessions"):
+        sources = {row["source_run"] for row in site["cases"]}
+        site["sessions"] = {k: v for k, v in data["sessions"].items() if k in sources}
+        site["sources"] = [p for p in data.get("sources", []) if Path(p).parent.name in sources]
+    site["comparison"] = _guest_comparison(folder, site)
+    if name == "summary.json":
+        return json.dumps(site, indent=2)
+    if name == "summary.md":
+        return _markdown(site)
+    return _summary(folder, site, case_groups(site))
+
+
+def _site_progress(folder, done):
     batch = BatchProgress(folder)
     stopped = (folder / "progress.stopped").exists()
     try:
-        batch.read(stopped)
+        batch.read(stopped, guests_only=True)
         if not batch.total:
+            if any(folder.glob("run-*.state")):
+                raise FileNotFoundError
             return
         job = ""
         for key, entry in batch.entries.items():
@@ -68,9 +120,10 @@ def _legacy_progress(folder):
                     and event.get("event") == "worker_start"):
                 job = event.get("job_id", "")
             break
-        done = (folder / "summary.html").is_file()
         status = "Batch stopped" if stopped else "Batch complete" if done else "Collected so far"
         return batch.render(done or stopped, status, job)
+    except FileNotFoundError:
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         return
 
@@ -173,7 +226,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
             if path in ("/", "/index.html"):
                 return self._text(run_index.index_page(repository=repository))
             if path == "/api/runs":
-                return self._text(json.dumps(run_index.index_runs(root), separators=(",", ":")), "application/json")
+                return self._text(json.dumps(run_index.index_runs(root, guests_only=True), separators=(",", ":")), "application/json")
             if path == "/api/live":
                 import time
                 active, members = set(), set()
@@ -182,12 +235,16 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                         continue
                     page = folder / "progress.html"
                     try:
-                        if _local(folder, directory=True) and _local(page):
-                            if folder.name.startswith("run-global-"):
-                                members.update(p.stem for p in folder.glob("run-*.state") if _local(p))
-                            if not (folder / "progress.stopped").exists() and time.time() - page.stat().st_mtime < 1800:
-                                active.add(folder.name)
-                    except OSError:
+                        if not _local(folder, directory=True) or not _local(page):
+                            continue
+                        if folder.name.startswith("run-global-"):
+                            states = [p for p in folder.glob("run-*.state") if _local(p)]
+                            members.update(p.stem for p in states)
+                            if states and all((_read_json(p) or {}).get("guest_total") == 0 for p in states):
+                                continue
+                        if not (folder / "progress.stopped").exists() and time.time() - page.stat().st_mtime < 1800:
+                            active.add(folder.name)
+                    except (OSError, AttributeError):
                         continue
                 return self._text(json.dumps(sorted(active - members)), "application/json")
             if match := re.fullmatch(r"/api/jobs/([0-9a-f]{64})/build\.log", path):
@@ -216,7 +273,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                 return self._text(json.dumps(jobs), "application/json")
             try:
                 self._report(path.removeprefix("/"))
-            except (FileNotFoundError, NotADirectoryError, PermissionError):
+            except (OSError, TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError):
                 self.send_error(404)
 
         def _report(self, path):
@@ -239,6 +296,19 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
             file = _directory(root, parent) / name
             if not _local(file):
                 raise FileNotFoundError
+            case = None
+            if match := re.fullmatch(r"(run-[\w-]+)/(?:case-|evidence-)?(\d{4,})(?:[./-].*)", path):
+                case = _read_json(root / match[1] / f"case-{match[2]}.json")
+                if case and case.get("target") == "host":
+                    raise FileNotFoundError
+            if name.startswith(("summary.", "part-")) or (name == "progress.html" and not parent.startswith("run-global-")):
+                if page := _site_report(file.parent, name):
+                    return self._text(page, _TYPES.get(file.suffix, "text/plain; charset=utf-8"))
+            if name == "progress.html" and parent.startswith("run-global-"):
+                with file.open("rb") as stream:
+                    done = b"Global summary" in stream.read(65536) or (file.parent / "summary.html").is_file()
+                if page := _site_progress(file.parent, done):
+                    return self._text(page)
             with file.open("rb") as source:
                 self.send_response(200)
                 self.send_header("Content-Type", _TYPES.get(file.suffix, "text/plain; charset=utf-8"))
@@ -247,15 +317,17 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                     # Already-running workers keep their original template in memory.
                     # Only adapt the generated header. Leave stored evidence untouched.
                     prefix = source.read(65536)
+                    if case and case.get("target") in ("unselected", "router (unresolved)"):
+                        # Older batches put unselected guest skips in the host part.
+                        head, marker, rest = prefix.partition(b"<h1>")
+                        head = re.sub(rb'href="part-\d+\.html', b'href="summary.html', head)
+                        head = re.sub(rb'(#after=run-[\w-]+)-part-\d+&amp;', rb'\1&amp;', head)
+                        prefix = head + marker + rest
                     if name == "summary.html":
                         prefix = _legacy_batch(file.parent, prefix)
                     old = b"<body><header><strong>ros-vm-tests</strong>"
                     head, marker, rest = prefix.partition(old)
                     if marker and b"<main>" not in head:
-                        if name == "progress.html" and parent.startswith("run-global-"):
-                            if page := _legacy_progress(file.parent):
-                                self.wfile.write(page.encode("utf8"))
-                                return
                         head = head.replace(b"ros-vm-tests</title>", PRODUCT.encode() + b"</title>", 1)
                         prefix = head + b"<body><header>" + WORDMARK.encode() + rest
                     self.wfile.write(prefix)

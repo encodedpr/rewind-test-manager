@@ -47,12 +47,85 @@ def test_dynamic_index_and_local_origin(viewer, tmp_path):
     (run / "summary.html").touch()
     (run / "summary.json").write_text(json.dumps(dict(
         started_utc="2026-12-27T00:00:00Z", status="passed", duration_s=1,
-        cases=[dict(target="host", nodeid="test_a.py::test_b", suite="Functions",
+        cases=[dict(target="reactos", nodeid="test_a.py::test_b", suite="Functions",
                     html="case-0001.html", outcome="passed", duration_s=1)])))
     assert [r["id"] for r in json.loads(viewer("/api/runs?refresh=1")[1])] == ["run-new"]
     for host in ("127.0.0.1", "127.0.0.1:0", "attacker.invalid"):
         assert viewer("/api/runs", host=host)[0] == 403
     assert viewer("/api/runs", method="POST")[0] in (405, 501)
+
+
+def test_site_excludes_host_checks_from_saved_reports_and_direct_links(viewer, tmp_path):
+    from datetime import datetime, timezone
+    from vmtest.report import RunSummary, write_reports
+
+    folder = tmp_path / "run-global-mixed"
+    folder.mkdir()
+    start = datetime.now(timezone.utc)
+    rows = [dict(id=i, module=f"tests/test_{name}.py", suite="Functions", test=f"test_{name}",
+                 nodeid=f"tests/test_{name}.py::test_{name}", target=target, outcome=result,
+                 duration_s=1, source_run="run-source", source_id=i)
+            for i, (name, target, result) in enumerate([
+                ("privatecheck", "host", "failed"), ("guestcheck", "reactos", "passed"),
+                ("router", "unselected", "skipped")], 1)]
+    data = RunSummary.summarize(rows, [], start, 3, 1)
+    data["sessions"] = {"run-source": dict(started_utc=start.isoformat(), duration_s=3)}
+    write_reports(folder, data)
+    original = (folder / "summary.json").read_bytes()
+    assert b"privatecheck" in original
+    base = "/run-global-mixed/"
+    history = json.loads(viewer("/api/runs")[1])
+    assert [r["page"] for r in history] == ["part-002.html"]
+    for ext in ("html", "md", "json"):
+        status, page = viewer(base + "summary." + ext)
+        assert status == 200 and b"privatecheck" not in page and b"guestcheck" in page
+        assert b"Host checks" not in page and b"part-001.html" not in page
+    public = json.loads(viewer(base + "summary.json")[1])
+    assert public["totals"] == {"passed": 1, "skipped": 1}
+    assert public["status"] == "passed_with_skips" and public["exit_code"] == 0
+    assert [r["id"] for r in public["cases"]] == [2, 3]
+    assert viewer(base + "case-0002.html")[0] == viewer(base + "part-002.html")[0] == 200
+    skipped = viewer(base + "case-0003.html")[1]
+    assert b'part-001.html' not in skipped and b'href="summary.html">All tests' in skipped
+    for url in ("part-001.html", "case-0001.html", "case-0001.json"):
+        assert viewer(base + url)[0] == 404
+    assert (folder / "summary.json").read_bytes() == original
+
+
+def test_site_progress_counts_guest_cases_even_when_pytest_drives_them(viewer, tmp_path):
+    from vmtest.live import BatchProgress, LiveProgress
+    batch, source = tmp_path / "run-global-demo", tmp_path / "run-demo"
+    batch.mkdir()
+    source.mkdir()
+    live = LiveProgress(source, 2, batch, guest_total=1)
+    for i, target in enumerate(("reactos", "host"), 1):
+        row = dict(id=i, nodeid=f"tests/test_demo.py::test_{target}", target=target,
+                   module="tests/test_demo.py", suite="Functions", test=f"test_{target}")
+        live.start(row, "host", "Host pytest")
+        if i == 1:
+            batch_page = BatchProgress(batch)
+            batch_page.refresh()
+            assert b"0 / 1 finished" in viewer("/run-global-demo/progress.html")[1]
+        live.finish(row, "passed")
+    BatchProgress(batch).refresh()
+    page = viewer("/run-global-demo/progress.html")[1]
+    assert b"1 / 1 finished" in page and b"test_reactos" in page and b"test_host" not in page
+
+
+def test_host_only_session_is_private_even_while_running(viewer, tmp_path):
+    from vmtest.live import BatchProgress, LiveProgress
+    batch, source = tmp_path / "run-global-private", tmp_path / "run-private"
+    batch.mkdir()
+    source.mkdir()
+    row = dict(id=1, nodeid="test_example.py::test_private", target="host")
+    live = LiveProgress(source, 1, batch, guest_total=0)
+    live.start(row, "host", "Host pytest")
+    BatchProgress(batch).refresh()
+    assert json.loads(viewer("/api/live")[1]) == []
+    assert viewer("/run-global-private/progress.html")[0] == 404
+    (source / "summary.html").write_bytes(b"private")
+    (source / "summary.json").write_text(json.dumps(dict(cases=[row])))
+    assert viewer("/run-private/summary.html")[0] == viewer("/run-private/summary.json")[0] == 404
 
 
 def test_preflight_skips_stay_in_reports_but_do_not_create_runs(viewer, tmp_path):

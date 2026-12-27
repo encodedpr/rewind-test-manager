@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .history import _local, has_results, summaries, visible_parts
-from .html_report import _page, case_name, case_seconds, check_rate, report_group, run_label
+from .html_report import _page, case_name, case_seconds, check_rate, guest_summary, report_group, run_label
 from .runners import runner_info, runner_label
 
 _MARKER = "<!-- ros-vm-tests run index -->\n"
@@ -68,13 +68,15 @@ def _record(folder, data):
                 revision=", ".join(c for c in commits if re.fullmatch("[0-9a-f]{40}", c)))
 
 
-def _runs(root):
+def _runs(root, guests_only):
     records, members = [], set()
     for folder, data in summaries(root):
         try:
             if data.get("runs"):
                 parts = []
                 for n, part, rows in visible_parts(data):
+                    if guests_only and part["target"] == "host":
+                        continue
                     page = part["page"]
                     if not _local(folder / page):
                         raise ValueError("Invalid batch page")
@@ -85,6 +87,10 @@ def _runs(root):
                 members.update(data["sessions"])
                 records.extend(parts)
                 continue
+            if guests_only:
+                data = guest_summary(data)
+                if data is None:
+                    continue
             if not data.get("collection_errors") and not has_results(data["cases"]):
                 continue
             run = _record(folder, data)
@@ -95,8 +101,8 @@ def _runs(root):
     yield from (run for run in records if run["id"] not in members)
 
 
-def index_runs(root: Path):
-    return sorted(_runs(root), key=lambda r: (r["start"], r["id"]), reverse=True)
+def index_runs(root: Path, *, guests_only=False):
+    return sorted(_runs(root, guests_only), key=lambda r: (r["start"], r["id"]), reverse=True)
 
 
 def index_page(runs=None, *, repository=None):

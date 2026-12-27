@@ -99,7 +99,10 @@ def compare_runs(directory: Path, data: dict) -> dict | None:
                 name = folder.name
     if latest is None:
         return None
+    return outcome_changes(name, previous, cases)
 
+
+def outcome_changes(name, previous, cases):
     result = dict(previous=name, regressions=[], recoveries=[], unchanged=0, other_changes=0)
     for key, outcome in cases.items():
         before = previous[key]

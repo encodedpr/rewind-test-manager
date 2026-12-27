@@ -202,15 +202,16 @@ def _publish_file(tmp, path):
 
 
 class LiveProgress:
-    def __init__(self, root, total, batch=None):
+    def __init__(self, root, total, batch=None, *, guest_total=None):
         self.root, self.total = root, total
+        self.guest_total = guest_total
         self.batch = batch
         self.lock = Lock()
         self.entries = {}
 
     def start(self, row, worker, machine, *, preparing=False):
         with self.lock:
-            self.entries[row["id"]] = dict(node=row["nodeid"], labels=_labels(row), worker=worker, machine=machine,
+            self.entries[row["id"]] = dict(node=row["nodeid"], target=row.get("target"), labels=_labels(row), worker=worker, machine=machine,
                                            start=time.time(), status="Preparing guest" if preparing else "Running")
             self._publish()
 
@@ -310,14 +311,19 @@ class LiveProgress:
             state = self.batch / (self.root.name + ".state")
             try:
                 tmp = state.with_suffix(".tmp")
-                tmp.write_text(json.dumps(dict(total=self.total, entries=self.entries, done=done,
+                tmp.write_text(json.dumps(dict(total=self.total, guest_total=self.guest_total, entries=self.entries, done=done,
                                                job=os.getenv("VMTEST_JOB_ID"))), encoding="utf8")
                 _publish_file(tmp, state)
             except OSError as exc:
                 warnings.warn(f"Could not publish batch status: {exc}", stacklevel=2)
             if not self.entries:
                 return
-        page = self.render(done, batch_status)
+        if self.batch and self.guest_total is not None and self.guest_total < self.total:
+            guests = LiveProgress(self.root, self.guest_total)
+            guests.entries = {i: e for i, e in self.entries.items() if e["target"] != "host"}
+            page = guests.render(done)
+        else:
+            page = self.render(done, batch_status)
         tmp = self.root / "progress.tmp"
         try:
             tmp.write_text(page, encoding="utf8")
@@ -330,14 +336,33 @@ class BatchProgress(LiveProgress):
     def __init__(self, root):
         super().__init__(root, 0)
 
-    def read(self, stopped=False):
+    def read(self, stopped=False, *, guests_only=False):
         entries, total = {}, 0
         for path in self.root.glob("run-*.state"):
             if not re.fullmatch(r"run-[a-zA-Z0-9_-]+", path.stem) or not _local(path):
                 continue
             state = json.loads(path.read_text(encoding="utf8"))
-            total += state["total"]
+            expected = state.get("guest_total") if guests_only else None
+            total += state["total"] if expected is None else expected
+            # Older state files lack targets. The host worker also ran guest setup.
+            targets = {}
+            if guests_only and "guest_total" not in state and state["done"]:
+                source = self.root.parent / path.stem
+                summary = source / "summary.json"
+                if summary.is_file() and _local(source, directory=True) and _local(summary):
+                    rows = json.loads(summary.read_text(encoding="utf8"))["cases"]
+                    targets = {str(r["id"]): r["target"] for r in rows}
             for number, entry in state["entries"].items():
+                target = entry.get("target", targets.get(number))
+                if guests_only and target is None and "target" not in entry:
+                    if (entry.get("labels") or [""])[-1] in ("Rewind unit", "Rewind integration"):
+                        target = "host"
+                if guests_only and target == "host":
+                    if expected is None:
+                        total -= 1
+                    continue
+                if guests_only and entry["worker"] == "host":
+                    entry.update(worker="pytest", machine="Guest setup")
                 key = f"{path.stem}-{int(number)}"
                 entry["job"] = state.get("job")
                 entry["result"] = f"../{path.stem}/case-{int(number):04d}.html" if state["done"] else None

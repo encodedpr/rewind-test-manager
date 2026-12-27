@@ -10,15 +10,14 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 
 from .drivers.capture import capture_case
 from .history import compare_runs, has_results
-from .html_report import PRODUCT, report_group, test_kind
+from .html_report import _markdown, summary_fields
 from .rostests import boot_commit
-from .runners import runner_info, runner_label
+from .runners import runner_info
 from .run_index import write_index
 from .config import results_dir, native_settings
 
@@ -42,45 +41,6 @@ def _file_size(path):
         return path.stat().st_size
     except OSError:
         return None
-
-
-def _table(label, groups):
-    columns = ["passed", "failed", "error", "skipped", "xfailed", "xpassed", "not_run"]
-    headings = "Passed | Failed | Errors | Skipped | XFail | XPass | Not run"
-    lines = [f"| {label} | {headings} |", "| --- |" + " ---: |" * len(columns)]
-    for name, counts in groups.items():
-        lines.append(f"| {name} | " + " | ".join(str(counts.get(key, 0)) for key in columns) + " |")
-    return lines
-
-
-def _markdown(data):
-    mode = data.get("notice") or f"pytest exit {data['exit_code']}"
-    lines = [f"# {PRODUCT} run summary", "", f"**{data['status'].replace('_', ' ').capitalize()}** · {data['started_utc']} · "
-             f"{data['duration_s']:.2f} s · {mode}", "",
-             f"{len(data['cases'])} selected cases. [Full results](summary.json)", "",
-             *_table("Target", {**data["targets"], "Total": data["totals"]}), "",
-             *_table("Module", {name: m["totals"] for name, m in data["modules"].items()}), "",
-             *_table("Module / suite", data["suites"]), ""]
-    if data.get("reactos_commits"):
-        lines[4:4] = ["ReactOS commit " + ", ".join(f"`{c}`" for c in data["reactos_commits"]), ""]
-    if native := data.get("native_summary"):
-        coverage = f"{native['counted']} of {native['selected']} cases contributed counts"
-        lines[4:4] = ["## Native results", "",
-                      f"{coverage} · Cases with warnings {native['warning_cases']}", "",
-                      " · ".join(f"{k.replace('_', ' ').capitalize()} {v}" for k, v in native["outcomes"].items()),
-                      "", " · ".join(f"{v:,} {k}" for k, v in data["assertions"].items()), ""]
-    details = [f"- [Collection error]({path})" for path in data["collection_errors"]]
-    for row in sorted(data["cases"], key=lambda case: case["outcome"] == "passed"):
-        links = [f"[{key}]({quote(row[key])})" for key in ("detail", "debug", "stdout", "stderr", "serial", "artifacts", "raw_stdout", "raw_stderr", "capture", "steps", "combined")
-                 if key in row]
-        links.extend(f"[frame {i}]({quote(p)})" for i, p in enumerate(row["screenshots"], 1))
-        links.extend("Warning — " + message for message in row.get("native", {}).get("warnings", []))
-        if links or row["outcome"] != "passed":
-            details.append(f"- {row['id']} · {row['target']} · [`{row['nodeid']}`]({row['html']}) · "
-                           f"{row['outcome']} · {runner_label(row)} " + " ".join(links))
-    if details:
-        lines.extend(["## Case details and evidence", "", *details])
-    return "\n".join(lines) + "\n"
 
 
 class RunSummary:
@@ -108,7 +68,8 @@ class RunSummary:
     def live(self):
         from .live import LiveProgress
         print(f"Live progress: {self.directory / 'progress.html'}", flush=True)
-        return LiveProgress(self.directory, len(self.cases), self.batch)
+        guests = sum(row["target"] != "host" for row in self.cases.values())
+        return LiveProgress(self.directory, len(self.cases), self.batch, guest_total=guests)
 
     def pytest_collection_finish(self, session):
         native_target = None
@@ -299,39 +260,8 @@ class RunSummary:
 
     @staticmethod
     def summarize(cases, errors, started, duration_s, exitstatus):
-        targets, modules, suites = defaultdict(Counter), {}, {}
-        kinds = defaultdict(Counter)
-        totals = Counter()
-        for row in cases:
-            outcome = row["outcome"]
-            row["test_kind"] = test_kind(row)
-            kinds[row["test_kind"]][outcome] += 1
-            targets[row["target"]][outcome] += 1
-            group, name = row["module"], row["suite"]
-            if group == "tests/test_rostests.py":
-                group, name = report_group(row)
-            module = modules.setdefault(group, dict(totals=Counter(), suites={}))
-            module["totals"][outcome] += 1
-            suite = module["suites"].setdefault(name, dict(totals=Counter(), tests=[]))
-            suite["totals"][outcome] += 1
-            suite["tests"].append(row["id"])
-            suites[f"{group}::{name}"] = suite["totals"]
-            totals[outcome] += 1
-        if errors or totals["error"] or totals["failed"]:
-            status = "failed"
-        elif exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED:
-            status = "empty"
-        elif exitstatus or totals["not_run"]:
-            status = "incomplete"
-        elif totals["skipped"] == len(cases):
-            status = "skipped"
-        elif set(totals) == {"passed", "skipped"}:
-            status = "passed_with_skips"
-        else:
-            status = "passed" if set(totals) == {"passed"} else "mixed"
         return dict(started_utc=started.isoformat(), duration_s=duration_s,
-                    status=status, exit_code=int(exitstatus), totals=totals, targets=targets,
-                    modules=modules, suites=suites, test_kinds=kinds, cases=cases, collection_errors=errors)
+                    **summary_fields(cases, errors, exitstatus, empty=exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED))
 
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):

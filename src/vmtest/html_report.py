@@ -1,6 +1,6 @@
 """Offline test reports. All guest text is escaped before display."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from html import escape
 from math import isfinite
 from pathlib import Path
@@ -522,6 +522,94 @@ def _history_link(data, row=None):
     return links
 
 
+def _table(label, groups):
+    columns = ["passed", "failed", "error", "skipped", "xfailed", "xpassed", "not_run"]
+    headings = "Passed | Failed | Errors | Skipped | XFail | XPass | Not run"
+    lines = [f"| {label} | {headings} |", "| --- |" + " ---: |" * len(columns)]
+    for name, counts in groups.items():
+        lines.append(f"| {name} | " + " | ".join(str(counts.get(key, 0)) for key in columns) + " |")
+    return lines
+
+
+def _markdown(data):
+    mode = data.get("notice") or f"pytest exit {data['exit_code']}"
+    lines = [f"# {PRODUCT} run summary", "", f"**{data['status'].replace('_', ' ').capitalize()}** · {data['started_utc']} · "
+             f"{data['duration_s']:.2f} s · {mode}", "",
+             f"{len(data['cases'])} selected cases. [Full results](summary.json)", "",
+             *_table("Target", {**data["targets"], "Total": data["totals"]}), "",
+             *_table("Module", {name: m["totals"] for name, m in data["modules"].items()}), "",
+             *_table("Module / suite", data["suites"]), ""]
+    if data.get("reactos_commits"):
+        lines[4:4] = ["ReactOS commit " + ", ".join(f"`{c}`" for c in data["reactos_commits"]), ""]
+    if native := data.get("native_summary"):
+        coverage = f"{native['counted']} of {native['selected']} cases contributed counts"
+        lines[4:4] = ["## Native results", "",
+                      f"{coverage} · Cases with warnings {native['warning_cases']}", "",
+                      " · ".join(f"{k.replace('_', ' ').capitalize()} {v}" for k, v in native["outcomes"].items()),
+                      "", " · ".join(f"{v:,} {k}" for k, v in data["assertions"].items()), ""]
+    details = [f"- [Collection error]({path})" for path in data["collection_errors"]]
+    for row in sorted(data["cases"], key=lambda case: case["outcome"] == "passed"):
+        links = [f"[{key}]({quote(row[key])})" for key in ("detail", "debug", "stdout", "stderr", "serial", "artifacts", "raw_stdout", "raw_stderr", "capture", "steps", "combined")
+                 if key in row]
+        links.extend(f"[frame {i}]({quote(p)})" for i, p in enumerate(row["screenshots"], 1))
+        links.extend("Warning — " + message for message in row.get("native", {}).get("warnings", []))
+        if links or row["outcome"] != "passed":
+            details.append(f"- {row['id']} · {row['target']} · [`{row['nodeid']}`]({row['html']}) · "
+                           f"{row['outcome']} · {runner_label(row)} " + " ".join(links))
+    if details:
+        lines.extend(["## Case details and evidence", "", *details])
+    return "\n".join(lines) + "\n"
+
+
+def summary_fields(cases, errors, exitstatus, *, empty=False):
+    targets, modules, suites = defaultdict(Counter), {}, {}
+    kinds = defaultdict(Counter)
+    totals = Counter()
+    for row in cases:
+        outcome = row["outcome"]
+        row["test_kind"] = test_kind(row)
+        kinds[row["test_kind"]][outcome] += 1
+        targets[row["target"]][outcome] += 1
+        group, name = row["module"], row["suite"]
+        if group == "tests/test_rostests.py":
+            group, name = report_group(row)
+        module = modules.setdefault(group, dict(totals=Counter(), suites={}))
+        module["totals"][outcome] += 1
+        suite = module["suites"].setdefault(name, dict(totals=Counter(), tests=[]))
+        suite["totals"][outcome] += 1
+        suite["tests"].append(row["id"])
+        suites[f"{group}::{name}"] = suite["totals"]
+        totals[outcome] += 1
+    if errors or totals["error"] or totals["failed"]:
+        status = "failed"
+    elif empty:
+        status = "empty"
+    elif exitstatus or totals["not_run"]:
+        status = "incomplete"
+    elif totals["skipped"] == len(cases):
+        status = "skipped"
+    elif set(totals) == {"passed", "skipped"}:
+        status = "passed_with_skips"
+    else:
+        status = "passed" if set(totals) == {"passed"} else "mixed"
+    return dict(status=status, exit_code=int(exitstatus), totals=totals, targets=targets,
+                modules=modules, suites=suites, test_kinds=kinds, cases=cases, collection_errors=errors)
+
+
+def guest_summary(data):
+    """Recount a mixed session without changing the private report or its case IDs."""
+    cases = [row for row in data["cases"] if row["target"] != "host"]
+    if len(cases) == len(data["cases"]):
+        return data
+    if not cases:
+        return None
+    errors = data.get("collection_errors", [])
+    code = data.get("exit_code", 0)
+    if code == 1 and not errors and not any(r["outcome"] in ("error", "failed") for r in cases):
+        code = 0
+    return dict(data, **summary_fields(cases, errors, code))
+
+
 def batch_links(runs):
     links = [_link(run["page"], f'{run_label(run)} · {len(run["case_ids"])} '
                    + ("test" if len(run["case_ids"]) == 1 else "tests")) for run in runs]
@@ -775,13 +863,18 @@ def run_label(run):
     return f'{run.get("os_version") or _target(run["target"])} · {name}{short}'
 
 
-def report_pages(directory, data):
+def case_groups(data):
     order = {"failed": 0, "error": 0, "passed": 2}
     groups = {}
     for row in sorted(data["cases"], key=lambda r: order.get(r["outcome"], 1)):
         module, suite = report_group(row)
         rows = groups.setdefault((module, suite), [])
         rows.append(dict(row, module=module, suite=suite))
+    return groups
+
+
+def report_pages(directory, data):
+    groups = case_groups(data)
     for rows in groups.values():
         for index, row in enumerate(rows):
             yield row["html"], _case(directory, data, rows, index)
