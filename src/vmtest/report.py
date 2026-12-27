@@ -15,7 +15,7 @@ from urllib.parse import quote
 import pytest
 
 from .drivers.capture import capture_case
-from .history import compare_runs
+from .history import compare_runs, has_results
 from .html_report import PRODUCT, report_group, test_kind
 from .rostests import boot_commit
 from .runners import runner_info, runner_label
@@ -393,6 +393,8 @@ def snapshot_runs(data):
         groups[key].append(row)
     runs = []
     for (target, version, commit, kind, snapshot, _), rows in groups.items():
+        if not has_results(rows):
+            continue
         parts = [sessions[name] for name in sorted({r["source_run"] for r in rows})]
         times = [(datetime.fromisoformat(p["started_utc"]), p["duration_s"]) for p in parts]
         start = min(t for t, _ in times)

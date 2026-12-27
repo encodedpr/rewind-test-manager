@@ -8,7 +8,7 @@ from html import escape
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .history import _local, summaries
+from .history import _local, has_results, summaries, visible_parts
 from .html_report import _page, case_name, case_seconds, check_rate, report_group, run_label
 from .runners import runner_info, runner_label
 
@@ -73,18 +73,19 @@ def _runs(root):
     for folder, data in summaries(root):
         try:
             if data.get("runs"):
-                cases = {r["id"]: r for r in data["cases"]}
                 parts = []
-                for n, part in enumerate(data["runs"], 1):
-                    page = f"part-{n:03d}.html"
-                    if part["page"] != page or not _local(folder / page):
+                for n, part, rows in visible_parts(data):
+                    page = part["page"]
+                    if not _local(folder / page):
                         raise ValueError("Invalid batch page")
-                    item = _record(folder, dict(part, cases=[cases[i] for i in part["case_ids"]]))
+                    item = _record(folder, dict(part, cases=rows))
                     item.update(id=f"{folder.name}-part-{n:03d}", folder=folder.name, page=page,
                                 snapshot=run_label(part))
                     parts.append(item)
                 members.update(data["sessions"])
                 records.extend(parts)
+                continue
+            if not data.get("collection_errors") and not has_results(data["cases"]):
                 continue
             run = _record(folder, data)
         except (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError):

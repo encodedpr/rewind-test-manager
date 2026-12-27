@@ -522,6 +522,12 @@ def _history_link(data, row=None):
     return links
 
 
+def batch_links(runs):
+    links = [_link(run["page"], f'{run_label(run)} · {len(run["case_ids"])} '
+                   + ("test" if len(run["case_ids"]) == 1 else "tests")) for run in runs]
+    return '<p class="details"><b>Runs in this batch</b>' + " ".join(links) + '</p>' if links else ""
+
+
 def _summary(directory, data, groups):
     totals = data["totals"]
     keys = ("failed", "error", "passed", "skipped", "xfailed", "xpassed", "not_run")
@@ -537,9 +543,7 @@ def _summary(directory, data, groups):
     content.append(f'<div aria-hidden="true" class="track">{bars}</div>')
     content.append(_comparison(directory, data.get("comparison")))
     if data.get("runs"):
-        links = [_link(run["page"], f'{run_label(run)} · {len(run["case_ids"])} '
-                       + ("test" if len(run["case_ids"]) == 1 else "tests")) for run in data["runs"]]
-        content.append('<p class="details"><b>Runs in this batch</b>' + " ".join(links) + '</p>')
+        content.append(batch_links(data["runs"]))
     elif data.get("snapshot_kind"):
         content.append('<p class="details">' + _e(run_label(data)) + ' · ' + _link("summary.html", "Batch overview") + '</p>')
     if data.get("sources"):

@@ -53,7 +53,7 @@ def test_most_recent_earlier_matching_selection(tmp_path):
 
 @pytest.mark.parametrize("invalid", [
     summary(1, "passed", collection_errors=["collection.txt"]),
-    summary(1, "not_run"), summary(1, "invalid"), summary(1),
+    summary(1, "skipped"), summary(1, "not_run"), summary(1, "invalid"), summary(1),
     summary(1, "passed", replay=True), summary(1, "passed", mode="replay"),
     summary(1, "passed", status="incomplete"), summary(1, "passed", exit_code=2),
     summary(1, "passed", started_utc="bad timestamp"),

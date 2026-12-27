@@ -7,6 +7,24 @@ from datetime import datetime
 from pathlib import Path
 
 
+def has_results(cases):
+    """A guest may legitimately report a skip after it has started."""
+    return any(row["outcome"] not in ("skipped", "not_run") or row.get("native")
+               or row.get("snapshot_id") or row.get("serial") or row.get("capture")
+               for row in cases)
+
+
+def visible_parts(data):
+    """Preserve original page numbers for links into older batches."""
+    cases = {row["id"]: row for row in data["cases"]}
+    for n, part in enumerate(data["runs"], 1):
+        if part["page"] != f"part-{n:03d}.html":
+            raise ValueError("Invalid batch page")
+        rows = [cases[i] for i in part["case_ids"]]
+        if has_results(rows):
+            yield n, part, rows
+
+
 def _session(data):
     if (not isinstance(data, dict) or data.get("collection_errors") != []
             or data.get("replay") or data.get("mode") == "replay"
@@ -25,7 +43,7 @@ def _session(data):
             if row["outcome"] not in ("passed", "failed", "error", "skipped", "xfailed", "xpassed"):
                 return None
             outcomes[key] = row["outcome"]
-        return start, outcomes
+        return (start, outcomes) if has_results(data["cases"]) else None
     except (KeyError, TypeError, ValueError):
         return None
 

@@ -145,4 +145,7 @@ def test_missing_apps_stay_with_their_workers_single_baseline():
     assert [part["case_ids"] for part in snapshot_runs(data)] == [[1, 2]]
     assert "snapshot_id" not in cases[0]
     cases.append(dict(cases[1], id=3, snapshot_id="a"*64))
-    assert len(snapshot_runs(data)) == 3
+    assert [part["case_ids"] for part in snapshot_runs(data)] == [[2], [3]]
+    assert data["cases"][0]["outcome"] == "skipped"
+    cases[1]["outcome"] = "skipped"
+    assert [part["case_ids"] for part in snapshot_runs(data)] == [[2], [3]]

@@ -55,6 +55,34 @@ def test_dynamic_index_and_local_origin(viewer, tmp_path):
     assert viewer("/api/runs", method="POST")[0] in (405, 501)
 
 
+def test_preflight_skips_stay_in_reports_but_do_not_create_runs(viewer, tmp_path):
+    batch = tmp_path / "run-global-test"
+    batch.mkdir()
+    meta = dict(started_utc="2026-12-27T00:00:00Z", status="skipped", duration_s=1)
+    skip = dict(id=1, target="win7-x86", nodeid="test_win.py::test_setup", suite="Setup",
+                html="case-0001.html", outcome="skipped", duration_s=0)
+    alone = tmp_path / "run-alone"
+    alone.mkdir()
+    (alone / "summary.html").touch()
+    (alone / "summary.json").write_text(json.dumps(dict(meta, cases=[skip])))
+    native = dict(skip, id=2, target="reactos", html="case-0002.html", native={"counted": False})
+    runs = [dict(meta, page=f"part-{row['id']:03d}.html", target=row["target"],
+                 case_ids=[row["id"]], snapshot_kind="unverified") for row in (skip, native)]
+    for run in runs:
+        (batch / run["page"]).touch()
+    raw = json.dumps(dict(runs=runs, cases=[skip, native], sessions={}))
+    (batch / "summary.json").write_text(raw)
+    page = (b'<p class="details"><b>Runs in this batch</b><a href="part-001.html">Windows</a> '
+            b'<a href="part-002.html">ReactOS</a></p><a href="case-0001.html">Skipped</a>')
+    (batch / "summary.html").write_bytes(page)
+    assert [r["id"] for r in json.loads(viewer("/api/runs")[1])] == ["run-global-test-part-002"]
+    body = viewer("/run-global-test/summary.html")[1]
+    assert b"part-001.html" not in body and b"part-002.html" in body and b"case-0001.html" in body
+    assert viewer("/run-global-test/part-001.html")[0] == 200
+    assert (batch / "summary.html").read_bytes() == page
+    assert viewer("/run-global-test/summary.json")[1] == raw.encode()
+
+
 def test_rewind_titles_and_running_worker_compatibility(viewer, tmp_path):
     from vmtest.html_report import _page
     from vmtest.worker_view import worker_page

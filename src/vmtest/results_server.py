@@ -16,8 +16,8 @@ from urllib.parse import unquote
 from . import run_index, worker_view
 from .config import results_dir
 from .live import BatchProgress
-from .history import _local
-from .html_report import PRODUCT, WORDMARK, _page
+from .history import _local, visible_parts
+from .html_report import PRODUCT, WORDMARK, _page, batch_links
 
 
 _RUN = r"run-[a-zA-Z0-9_-]+"
@@ -31,6 +31,21 @@ _NETWORK = re.compile(r"[0-9]{8}-[0-9]{6}-(?:[a-zA-Z0-9_]{8}-)?[a-zA-Z0-9_-]+(?:
 _LOGS = ("serial.log", "probe.txt", "routes.txt", "peer-0.log", "peer-1.log", "iphlpapi.txt", "windows-udp.txt")
 _TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json",
           ".png": "image/png", ".bmp": "image/bmp"}
+
+
+def _legacy_batch(folder, prefix):
+    before, marker, rest = prefix.partition(b'<p class="details"><b>Runs in this batch</b>')
+    _, end, after = rest.partition(b"</p>")
+    path = folder / "summary.json"
+    try:
+        if marker and end and _local(path):
+            data = json.loads(path.read_text(encoding="utf8"))
+            parts = [part for _, part, _ in visible_parts(data)]
+            if len(parts) != len(data["runs"]):
+                return before + batch_links(parts).encode() + after
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass  # Still serve the original report if its metadata is unavailable.
+    return prefix
 
 
 def _legacy_progress(folder):
@@ -232,6 +247,8 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                     # Already-running workers keep their original template in memory.
                     # Only adapt the generated header. Leave stored evidence untouched.
                     prefix = source.read(65536)
+                    if name == "summary.html":
+                        prefix = _legacy_batch(file.parent, prefix)
                     old = b"<body><header><strong>ros-vm-tests</strong>"
                     head, marker, rest = prefix.partition(old)
                     if marker and b"<main>" not in head:
