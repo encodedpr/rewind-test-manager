@@ -82,15 +82,18 @@ def test_restored_desktop_slices_only_current_log(tmp_path):
     log = root / "boot.log"
     log.write_bytes(b"previous")
     guest = Mock(digest="cd", work=root)
+    guest.dispatch.boot_debug = b"boot\n"
     guest.dispatch.cfg = {"connect_timeout_s": 3}
     guest.connection.makefile.side_effect = [io.BytesIO(), io.BytesIO()]
     for i in range(2):
         folder = tmp_path / str(i)
         folder.mkdir()
-        with restored(guest, folder, "cd"):
+        row = {}
+        with restored(guest, folder, "cd", row):
             with log.open("ab") as output:
                 output.write(bytes([i]))
-        assert guest.reader.closed and (folder / "com1-case.log").read_bytes() == bytes([i])
+        assert guest.reader.closed and (folder / "com1-case.log").read_bytes() == b"boot\n" + bytes([i])
+        assert row["during_test"]["serial"] == [5, 6]
     with pytest.raises(ValueError, match="media"):
         with restored(guest, tmp_path, "other"):
             pytest.fail("changed media must be rejected")
@@ -310,3 +313,25 @@ def test_installer_handles_intermediate_dialog_before_completion(key, text, butt
     pages = CATALOG["suites"][key]["pages"]
     assert pages[-2][1:] == [text, button]
     assert pages[-1][1] == "Completing"
+
+
+def test_offline_app_requirements_respect_overrides_and_hide_inputs(tmp_path, monkeypatch):
+    from vmtest import applications
+    monkeypatch.setenv("VMTEST_VNC_PASSWORD", "private-value")
+    key = "7-Zip/9.20"
+    cfg = {"suite": {key: {"package": "custom.exe", "fixture_program": "service.exe"}}}
+    data = applications.requirements(tmp_path, tmp_path, cfg)
+    assert len(data["cases"]) == 179
+    assert {"custom.exe", "service.exe"} <= set(data["missing_packages"])
+    assert "private-value" not in str(data)
+    (tmp_path / "custom.exe").write_bytes(b"offline")
+    assert "custom.exe" not in applications.requirements(tmp_path, tmp_path, cfg)["missing_packages"]
+
+
+def test_package_manifest_covers_all_external_guest_inputs(tmp_path):
+    from pathlib import Path
+    from vmtest import applications
+    manifest = Path(__file__).resolve().parents[1] / "packages.txt"
+    names = [line.split(" | ")[1] for line in manifest.read_text(encoding="utf8").splitlines()
+             if line and not line.startswith("#")]
+    assert sorted(names) == applications.requirements(tmp_path, tmp_path, {})["missing_packages"]

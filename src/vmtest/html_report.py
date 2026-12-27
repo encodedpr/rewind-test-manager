@@ -21,6 +21,9 @@ WORDMARK = (
 
 
 _STYLE = """
+tbody.folded tr[data-outcome],tbody.underFold{display:none!important}
+.group .toggle{border:none;background:transparent;padding:2px 8px;color:inherit}
+.toggle:before{content:"+"}.toggle[aria-expanded=true]:before{content:"\\2212"}
 :root{--ink:#202420;--muted:#626762;--rule:#d7dad3;--paper:#fff;--wash:#f4f5f2;
  --green:#13744b;--red:#b1262b;--amber:#8b5800;--mono:Consolas,'Liberation Mono',monospace}
 *{box-sizing:border-box}
@@ -166,6 +169,27 @@ function updateTimes(rows,groups){
 const form=document.querySelector('form'), rows=[...document.querySelectorAll('tr[data-outcome]')];
 const search=form.querySelector('input'), facets=[...form.querySelectorAll('.facet')];
 const groups=[...form.querySelectorAll('tbody')], suites=form.elements.suite;
+const closed=new Set();
+const key=g=>g.dataset.suite||g.dataset.module;
+function fold(){
+  for(const g of groups){
+    const shut=closed.has(key(g));
+    g.classList.toggle('folded',shut);
+    g.classList.toggle('underFold',!!g.dataset.suite&&closed.has(g.dataset.module));
+    g.querySelector('.toggle').setAttribute('aria-expanded',String(!shut));
+  }
+}
+for(const g of groups)g.querySelector('.toggle').onclick=()=>{
+  if(closed.has(key(g)))closed.delete(key(g));else closed.add(key(g));
+  fold();
+};
+document.getElementById('collapse').onclick=()=>{groups.forEach(g=>closed.add(key(g)));fold()};
+document.getElementById('expand').onclick=()=>{closed.clear();fold()};
+function reveal(){
+  closed.delete(form.elements.module.value);
+  closed.delete(suites.value);
+  fold();
+}
 function filter(){
   const m=form.elements.module.value;
   if(!m)suites.value='';
@@ -195,10 +219,12 @@ function navigate(){
   suites.value=suite ? module+'::'+suite : '';
   if(!form.elements.module.value)form.elements.module.value='';
   if(!suites.value)suites.value='';
+  reveal();
   filter();
 }
 function update(){
   filter();
+  reveal();
   const module=form.elements.module.value;
   const scope=module ? '#module='+encodeURIComponent(module) : '';
   const suite=suites.value.slice(module.length+2);
@@ -271,7 +297,8 @@ def _group_row(module, suite, rows, page="summary.html"):
     rate = check_rate(counts) or "\u2014"
     times = [t for row in rows if (t := case_seconds(row)) is not None]
     total = _duration(sum(times) if times else None)
-    return (f'<tr class="group {label.lower()}"><td colspan="3"><small>{label}</small>'
+    return (f'<tr class="group {label.lower()}"><td colspan="3">'
+            f'<button type="button" class="toggle" aria-expanded="true" aria-label="Toggle {_e(title)}"></button><small>{label}</small>'
             f'<a href="{url}">{_e(title)}</a></td><td class="num checks">{_e(rate)}</td>'
             f'<td class="num">{total}</td><td colspan="2"></td></tr>')
 
@@ -290,7 +317,8 @@ def _label(status):
 
 
 def _target(name):
-    return {"host": "Host", "ws2003": "Server 2003", "reactos": "ReactOS"}.get(name, name)
+    return {"host": "Host", "ws2003": "Server 2003", "reactos": "ReactOS",
+            "reactos-amd64": "ReactOS AMD64", "unselected": "No target selected"}.get(name, name)
 
 
 def _status(status):
@@ -419,7 +447,10 @@ def report_group(row):
     if not module.startswith("tests/test_"):
         return module, row["suite"]
     name = row["test"].removeprefix("test_").partition("[")[0]
-    if source in ("ahk", "rostests"):
+    if source == "rostests":
+        group = {"Kernel tests": "kmtests", "API tests": "apitests", "Wine tests": "winetests"}
+        return group.get(test_kind(row), "rostests"), suite_name(row)
+    if source == "ahk":
         return module, suite_name(row)
     if source == "router":
         if name in ("full_speed", "sustained"):
@@ -563,7 +594,8 @@ def _summary(directory, data, groups):
         content.append('</select><select name="review" aria-label="Finding"><option value="">All findings</option>')
         for key, count in findings.most_common():
             content.append(f'<option value="{_e(key)}">{_e(key)} ({count})</option>')
-    content.append("""</select><button type="reset">Reset</button><output id="count"></output></div>
+    content.append("""</select><button type="reset">Reset</button><button type="button" id="collapse">Collapse all</button>
+<button type="button" id="expand">Expand all</button><output id="count"></output></div>
 <p class="compare">Results show passed checks / executed checks. Group totals follow filters. Parallel test times can overlap.</p>
 <table aria-label="Test results"><thead><tr><th>Status</th><th>Test</th><th>Target</th><th class="num">Results</th>
 <th class="num">Time taken</th><th>Evidence</th><th>Data</th></tr></thead>""")
@@ -622,41 +654,20 @@ def _test_rows(rows):
 <td class="data">{_link(page, 'Details')}</td><td class="data">{_link(row['json'],'JSON')}</td></tr>"""
 
 
-def session_log(directory, path, worker=None):
-    """Find the original worker log for an excerpt, including in merged reports."""
-    match = re.fullmatch(r"((?:\.\./run-[\w-]+/)?)evidence-[0-9]{4,}/com1-case\.log", path)
-    if not match:
-        return path
-    if worker and re.fullmatch(r"guest-[0-9]{2}", worker):
-        folders = (worker,)
-    else:
-        folders = ("desktop/guest", "guest")
-    from .history import _local
-    for folder in folders:
-        relative = match[1] + folder + "/boot.log"
-        log = directory / relative
-        try:
-            if (_local(log) and _local(log.parent, directory=True)
-                    and log.resolve().is_relative_to(directory.parent.resolve())):
-                return relative
-        except OSError:
-            continue
-    return None
-
-
 def _log_preview(path, offsets):
     def text(chunk):
         return _e(chunk.decode("utf-8", "backslashreplace").replace("\0", "\\0"))
 
     start, stop = offsets or (0, 0)
     # Keep the first test message visible even after a long boot.
-    offset = start if start > 256 else 0
+    limit = 131072 if path.name == "com1-case.log" else 16384
+    offset = start if start > 256 and path.stat().st_size > limit else 0
     with path.open("rb") as stream:
         stream.seek(offset)
-        block = stream.read(16385)
-    more = " · Preview limited to 16 KiB" if len(block) > 16384 else ""
-    block = block[:16384]
-    if not offsets:
+        block = stream.read(limit + 1)
+    more = f" · Preview limited to {limit // 1024} KiB" if len(block) > limit else ""
+    block = block[:limit]
+    if not offsets or start == stop:
         return more, text(block) or "(empty)"
     start, stop = start - offset, stop - offset
     note = '<span class="during">During test</span>' + (" · Earlier output omitted" if offset else "")
@@ -743,13 +754,14 @@ def _case(directory, data, rows, index):
         if key in ("raw_stderr", "list_stderr") and not (directory / path).stat().st_size:
             continue
         note, preview = _log_preview(directory / path, row.get("during_test", {}).get(key))
-        full = session_log(directory, path, row.get("worker")) if key == "serial" else path
-        link = _link(full, "Open full file") if full else _link(path, "Open test excerpt")
+        link = _link(path, "Open full file")
         content += f'<details open id="{key}"><summary>{label}</summary>{link}{note}<pre>{preview}</pre></details>'
     return _page(data, name, links, content, script)
 
 
 def run_label(run):
+    if run["target"] in ("unselected", "router (unresolved)"):
+        return "No target selected"
     kind = run["snapshot_kind"]
     name = {"native": "Native", "installed": "Installed", "unverified": "Snapshot unknown", "host": "Host checks"}.get(kind, kind)
     if kind == "host":

@@ -57,11 +57,22 @@ def _workers(root, job_id, worker, case):
             continue
         tests = {}
         started = None
+        boot_end = None
+        waiting_for_first_case = False
         for event in _events(_safe(root, path.relative_to(root))):
             if (event.get("job_id") != job_id or event.get("run_id") != run
                     or event.get("worker") != int(name[6:])):
                 continue
             started = started or event.get("utc")
+            if event["event"] == "worker_start":
+                waiting_for_first_case = True
+            if event["event"] == "case_start":
+                if waiting_for_first_case:
+                    boot_end = event["offset"]
+                    waiting_for_first_case = False
+                if case and int(case) in tests:
+                    # A missing end event must never expose the next command's output.
+                    tests[int(case)].setdefault("end", event["offset"])
             number = event.get("id")
             if type(number) is not int or case and str(number) != case:
                 continue
@@ -80,20 +91,23 @@ def _workers(root, job_id, worker, case):
             prefix = f"{run}/evidence-{int(case):04}/native/"
             page = f"{run}/case-{int(case):04}.html"
             result.update(row, report="/"+page if _safe(root, page) else None)
-            session = f"{run}/{name}/boot.log"
-            result["session_log"] = "/" + session if _safe(root, session) else None
             result["console"] = {k: _tail(_safe(root, prefix+k+".log")) for k in ("stdout", "stderr")}
-            saved = _safe(root, f"{run}/evidence-{int(case):04}/com1-case.log")
+            session = f"{run}/evidence-{int(case):04}/com1-case.log"
+            saved = _safe(root, session)
+            result["session_log"] = "/" + session if saved else None
             if saved:
                 serial = _tail(saved)
             else:
-                serial = _tail(_safe(root, f"{run}/{name}/boot.log"), row["offset"], row.get("end"))
+                log = _safe(root, f"{run}/{name}/boot.log")
+                serial = _tail(log, row["offset"], row.get("end"))
                 if row["case_id"] is not None:
                     part = case_debug(serial.encode(), row["case_id"], partial=True)
                     if part is not None:
                         serial = part.decode()
                     elif "VMTEST-BEGIN" in serial:
                         serial = ""
+                if boot_end and boot_end <= row["offset"]:
+                    serial = _tail(log, 0, boot_end) + serial
             result["console"]["serial"] = serial
             capture = _safe(root, prefix+"capture.json")
             if capture:
@@ -157,7 +171,7 @@ def _timing(job, timeline, status, manual):
         attempts = _attempts(status, key, job["sha"])
     else:
         attempts = [dict(started=p["utc"], ended=timeline[i+1]["utc"] if i+1 < len(timeline) else None)
-                    for i, p in enumerate(timeline) if p["stage"] == "Building i386"]
+                    for i, p in enumerate(timeline) if p["stage"] in ("Building i386", "Building amd64")]
     if not attempts:
         return
     duration = sum(seconds(a["started"], a["ended"] or now) for a in attempts)
@@ -169,14 +183,46 @@ def _timing(job, timeline, status, manual):
         job["work_s"] += duration
 
 
+def _vm_settings(root):
+    settings = {}
+    for path in sorted(root.glob("run-*/workers.json")):
+        run = path.parent.name
+        if not re.fullmatch("run-[a-zA-Z0-9_-]+", run) or not _safe(root, path.relative_to(root)):
+            continue
+        try:
+            cfg = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        job = cfg.get("job_id")
+        if "job_id" not in cfg:
+            for log in path.parent.glob("guest-??/live.jsonl"):
+                event = next(_events(_safe(root, log.relative_to(root))), {})
+                if event.get("run_id") == run and (job := event.get("job_id")):
+                    break
+        if not isinstance(job, str) or not re.fullmatch("[0-9a-f]{64}", job):
+            continue
+        vm = {k: cfg[k] for k in ("max_parallel", "workers", "memory_mb", "cpus", "scratch_mib", "external_vms")
+              if type(cfg.get(k)) is int}
+        for key in ("arch", "cpu", "accel", "vga"):
+            if isinstance(cfg.get(key), str) and re.fullmatch("[A-Za-z0-9_.+-]+", cfg[key]):
+                vm[key] = cfg[key]
+        settings[job] = vm
+    return settings
+
+
 def jobs(root, queue, repository, job_id=None, worker=None, case=None):
     if queue is None:
         if job_id:
             raise FileNotFoundError
         return None
     rows = []
+    settings = _vm_settings(root)
     for path, record in _receipts(queue, repository, job_id):
         job = {k: record[k] for k in ("received", "repository", "branch", "sha")}
+        if path.stem in settings:
+            job["vm"] = settings[path.stem]
         status = queue.parent / "status"
         timeline = list(_events(_safe(status, path.stem + ".jsonl")))
         stage = _tail(_safe(status, path.stem + ".txt")) or "Queued"
@@ -255,15 +301,20 @@ function table(root,title,columns,rows){
   for(const cells of rows){const row=body.insertRow();for(const cell of cells)row.insertCell().append(cell)}
   block.append(t);
 }
+function hardware(v){
+  if(!v)return '\u2014';
+  return [v.arch,v.cpu,v.accel,v.cpus&&v.cpus+' vCPU',v.memory_mb&&v.memory_mb+' MiB RAM',
+          v.vga,v.scratch_mib&&v.scratch_mib+' MiB FAT32'].filter(Boolean).join(' \u00b7 ');
+}
 function render(data){
   const rows=el('div',''), info=el('div',''), origin=el('div','');
   if(Array.isArray(data)){
     const queued=data.filter(j=>j.stage==='Queued').reverse();
     for(const [label,list] of [['Active builds',data.filter(active)],['Queued builds',queued],
                               ['Completed builds',data.filter(j=>!active(j)&&j.stage!=='Queued')]]){
-      table(rows,label,['Branch','Commit','Status','Received','Build','Log',list===queued?'Waiting':'Total work'],list.map(j=>[
+      table(rows,label,['Branch','Commit','Status','VM settings','Max workers','Received','Build','Log',list===queued?'Waiting':'Total work'],list.map(j=>[
         link('/workers/'+j.id,j.branch),j.sha.slice(0,12),active(j)?live(j.stage):j.stage,
-        stamp(j.received),j.build?duration(j.build.duration_s)+(j.build.reused?' reused':''):'—',
+        hardware(j.vm),j.vm?.max_parallel??'\u2014',stamp(j.received),j.build?duration(j.build.duration_s)+(j.build.reused?' reused':''):'—',
         buildLog(j),j.started?duration(j.work_s):age(j)]));
     }
     info.textContent='Queue order is oldest first. Queued time measures the wait since the push.';
@@ -274,6 +325,8 @@ function render(data){
     origin.append(link(base,j.repository+' / '+j.branch),' · ',
        link('https://github.com/'+j.repository+'/commit/'+j.sha,j.sha.slice(0,12)),
        ' · ',stamp(j.received),' · ',j.stage);
+    if(j.vm)origin.append(el('div',hardware(j.vm)+' \u00b7 Max workers '+(j.vm.max_parallel??'\u2014')+
+      ' \u00b7 Assigned '+(j.vm.workers??'\u2014')));
     if(worker)origin.append(' · ',link(base+'/'+worker,worker));
     if(current){
       $('terminal').hidden=false;
@@ -302,7 +355,7 @@ function render(data){
         }));
         const history=[];
         if(j.build?.reused)j.build.attempts.forEach((a,i)=>history.push([
-          'Reused i386 build · attempt '+(i+1)+' · '+a.outcome,stamp(a.started),age(a)]));
+          'Reused build · attempt '+(i+1)+' · '+a.outcome,stamp(a.started),age(a)]));
         data.timeline.forEach((p,i)=>{
           if(p.stage.startsWith('Finished')||p.stage.endsWith('failed'))return;
           history.push([p.stage,stamp(p.utc),age({started:p.utc,ended:data.timeline[i+1]?.utc||j.ended})]);

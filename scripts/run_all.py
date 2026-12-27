@@ -17,7 +17,7 @@ import pytest
 
 from pack_rostests import pack, sha256
 from prepare_desktop import prepare
-from vmtest.config import REPO_ROOT, native_settings
+from vmtest.config import REPO_ROOT, native_settings, results_dir, iso_available
 from vmtest.rostests import generate, plan, visible_cases
 
 
@@ -31,6 +31,7 @@ def verified_snapshot(folder, digest):
         if (proof["iso_sha256"] == digest and proof["marker_created"] is True
                 and proof["marker_absent_after_restore"] is True
                 and read(folder / "guest/media.json")["disk_filesystem"] == "FAT32"
+                and (folder / "guest/snapshot-boot.log").is_file()
                 and proof["sha256"] == sha256(folder / "guest/scratch.qcow2")):
             return proof["sha256"]
     except (KeyError, TypeError, OSError, ValueError):
@@ -88,20 +89,76 @@ def desktop_profile(image, profile, cache, dest, cfg):
                     f'sha256="{checksum}"\n', encoding="utf8")
 
 
+def target_profile(lab, target):
+    profile = lab.get("target", {}).get(target, {})
+    if target != "reactos" and not profile:
+        raise ValueError(f"Configure [target.{target}] in the lab file")
+    options = {**lab, **profile, "selected": target}
+    if target != "reactos":
+        # A missing target-specific CD must never inherit another OS image.
+        for key in ("iso", "catalog", "desktop_iso"):
+            if key not in profile:
+                options.pop(key, None)
+    if target == "ros-amd64":
+        options["arch"] = "amd64"
+        if "qemu" not in profile:
+            options.pop("qemu", None)
+    elif target == "w2k3":
+        options["arch"] = "i386"
+    return options
+
+
 def stage(lab, work, cfg):
-    stock, tests, cache = (Path(lab[k]).resolve() for k in ("stock", "tests", "cache"))
-    catalog = work / "catalog.json"
-    catalog.write_text(json.dumps(generate(tests), indent=2), encoding="utf8")
+    if lab.get("selected") == "w2k3":
+        image = Path(lab["desktop_iso"]).resolve(strict=True)
+        profile = Path(lab["installed"]).resolve(strict=True)
+        data = tomllib.loads(profile.read_text(encoding="utf8"))
+        disk = data["installed"]
+        if disk["target"] != "ws2003" or sha256(Path(disk["base"])) != disk["sha256"].lower():
+            raise ValueError("Expected the verified Server 2003 disk")
+        baseline = data["desktop"]["baseline"]
+        guest = Path(baseline["directory"])
+        digest = read(image.with_name("build.json"))["sha256"][image.name]
+        proof = read(guest.parent / "isolation.json")
+        if (proof["iso_sha256"] != digest or sha256(image) != digest
+                or not proof["marker_created"] or not proof["marker_absent_after_restore"]
+                or proof["sha256"] != baseline["sha256"] or sha256(guest / "scratch.qcow2") != proof["sha256"]):
+            raise ValueError("Server 2003 baseline identity or isolation mismatch")
+        (work / "installed.toml").write_bytes(profile.read_bytes())
+        state = dict(target="ws2003", desktop=str(image), arch="i386")
+        (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
+        return state
+    cache = Path(lab["cache"]).resolve()
+    preparing = lab.get("stage_only")
+    if preparing or not lab.get("catalog"):
+        catalog = work / "catalog.json"
+        catalog.write_text(json.dumps(generate(Path(lab["tests"]).resolve()), indent=2), encoding="utf8")
+    else:
+        catalog = Path(lab["catalog"]).resolve(strict=True)
     os.environ["VMTEST_ROSTESTS_CATALOG"] = str(catalog)
-    native = pack(stock, tests, cache, all_visible=True, reuse=True)
-    cases, _, dispatch = plan(native, cfg)
+    if preparing:
+        stock = Path(lab["stock"]).resolve()
+        native = pack(stock, Path(lab["tests"]).resolve(), cache, all_visible=True, reuse=True)
+    else:
+        native = Path(lab["iso"]).resolve(strict=True)
+    cases, expected, dispatch = plan(native, cfg)
+    if not preparing and sha256(native) != expected:
+        raise ValueError("Configured native CD does not match build.json")
     if not dispatch or cases != visible_cases():
         raise ValueError("Staging omitted registered native cases")
-    desktop = pack(stock, stock, cache, ahk=True, reuse=True,
-                   apps=Path(lab["apps"]), media_dir=Path(lab["media"]))
-    for name in ("installed", "live"):
-        desktop_profile(desktop, Path(lab[name]).resolve(), cache, work / (name + ".toml"), cfg)
-    state = dict(native=str(native), desktop=str(desktop), catalog=str(catalog), native_cases=len(cases))
+    state = dict(arch=cfg["arch"], native=str(native), catalog=str(catalog), native_cases=len(cases))
+    if cfg["arch"] == "i386" and lab.get("desktops", True):
+        if preparing:
+            desktop = pack(stock, stock, cache, ahk=True, reuse=True,
+                           apps=Path(lab["apps"]), media_dir=Path(lab["media"]))
+            state["desktop"] = str(desktop)
+        elif iso_available(lab.get("desktop_iso")):
+            desktop = Path(lab["desktop_iso"]).resolve()
+            for name in ("installed", "live"):
+                desktop_profile(desktop, Path(lab[name]).resolve(), cache, work / (name + ".toml"), cfg)
+            state["desktop"] = str(desktop)
+        else:
+            print("Skipping Apps without a configured desktop_iso")
     (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
     return state
 
@@ -119,7 +176,7 @@ def pytest_run(work, name, nodes, **overrides):
         for line in stream:
             if match := re.match(r"^Run summary: (.+?[/\\]summary\.html)  \(", line):
                 folder = Path(match[1]).resolve().parent
-    if not folder or folder.parent != REPO_ROOT / "results" or not (folder / "summary.json").is_file():
+    if not folder or folder.parent != results_dir(REPO_ROOT) or not (folder / "summary.json").is_file():
         raise RuntimeError(f"Missing report for {name} (pytest exit {result.returncode}), see {log}")
     print(f"Finished {name} · {folder}", flush=True)
     return folder
@@ -148,7 +205,7 @@ def desktop_runs(work, state, workers, inputs):
         raise RuntimeError(f"Desktop collection failed (pytest exit {status})")
     groups = partitions(selection.installed, workers)
     jobs = [(f"desktop-{i}", "installed", group) for i, group in enumerate(groups, 1)]
-    if selection.live:
+    if selection.live and state.get("target") != "ws2003":
         jobs.append(("live", "live", selection.live))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = [pool.submit(pytest_run, work, name, subset, VMTEST_WORKER=name,
@@ -159,14 +216,16 @@ def desktop_runs(work, state, workers, inputs):
 
 
 def host_run(work):
+    for key in ("VMTEST_ARCH", "VMTEST_ROSTESTS_CONFIG", "VMTEST_QEMU"):
+        os.environ.pop(key, None)
     return pytest_run(work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"])
 
 
 @contextmanager
 def global_progress(work):
     from vmtest.live import BatchProgress
-    output = REPO_ROOT / "results" / ("run-global-" + work.name)
-    output.mkdir()
+    output = results_dir(REPO_ROOT) / ("run-global-" + work.name)
+    output.mkdir(parents=True)
     batch = BatchProgress(output)
     batch.refresh()
     print("Global progress:", output / "progress.html", flush=True)
@@ -203,10 +262,35 @@ def finish(output, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Private lab TOML file")
+    parser.add_argument("--target", choices=("reactos", "ros-amd64", "w2k3"), default="reactos")
     parser.add_argument("--stage-only", action="store_true")
+    parser.add_argument("--check-apps", action="store_true", help="Inventory local requirements without booting")
     args = parser.parse_args()
-    lab = tomllib.loads(args.config.read_text(encoding="utf8"))
+    config = tomllib.loads(args.config.read_text(encoding="utf8"))
+    if args.target != "reactos" and not config.get("target", {}).get(args.target):
+        print(f"Skipping {args.target} without a configured target")
+        return 0
+    lab = target_profile(config, args.target)
     os.chdir(REPO_ROOT)
+    if args.check_apps:
+        from vmtest.applications import requirements
+        profiles = [tomllib.loads(Path(lab[k]).read_text(encoding="utf8")) if lab.get(k) else {}
+                    for k in ("installed", "live")]
+        data = requirements(Path(lab["apps"]), Path(lab["media"]), *profiles)
+        report = Path(lab.get("app_report", Path(lab.get("results", "results")) / "app-requirements.json"))
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(data, indent=2), encoding="utf8")
+        print(len(data["cases"]), "cases,", len(data["missing_packages"]), "missing packages", report)
+        return 0
+    lab["stage_only"] = args.stage_only
+    key = "desktop_iso" if args.target == "w2k3" else "iso"
+    if not args.stage_only or args.target == "w2k3":
+        if key == "iso" and key not in lab and lab.get("settings") and args.target == "reactos":
+            settings = tomllib.loads(Path(lab["settings"]).read_text(encoding="utf8"))
+            lab[key] = settings.get("rostests", {}).get("iso")
+        if not iso_available(lab.get(key), REPO_ROOT):
+            print(f"Skipping {args.target} without a readable configured {key}")
+            return 0
     cache = Path(lab["cache"]).resolve()
     cache.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="batch-", dir=cache))
@@ -215,30 +299,46 @@ def main():
     for key in list(os.environ):
         if key.startswith("VMTEST_"):
             del os.environ[key]
-    os.environ.update(VMTEST_ROSTESTS_CONFIG=str(Path(lab["settings"]).resolve()),
-                      VMTEST_REACTOS_SOURCE=str(Path(lab["stock"]).resolve().parent),
-                      VMTEST_QEMU=lab["qemu"], VMTEST_TARGETS=str(work / "no-targets.toml"),
+    if "qemu" in lab:
+        os.environ["VMTEST_QEMU"] = lab["qemu"]
+    if "settings" in lab:
+        os.environ["VMTEST_ROSTESTS_CONFIG"] = str(Path(lab["settings"]).resolve())
+    if "arch" in lab:
+        os.environ["VMTEST_ARCH"] = lab["arch"]
+    if args.target != "w2k3" and ("stock" in lab or "source" in lab):
+        source = lab.get("source") or Path(lab["stock"]).resolve().parent
+        os.environ["VMTEST_REACTOS_SOURCE"] = str(Path(source).resolve())
+    os.environ.update(VMTEST_RESULTS=str(Path(lab.get("results", "results")).resolve()),
+                      VMTEST_TARGETS=str(work / "no-targets.toml"),
                       PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="", PYTHONIOENCODING="utf8",
-                      PATH=os.pathsep.join([*lab["toolchain"], os.environ["PATH"]]))
+                      PATH=os.pathsep.join([*lab.get("toolchain", []), os.environ["PATH"]]))
     cfg = native_settings()
     # Compiler temporaries belong on the build volume. Nested pytest projects
     # need their own system temp root outside this repository.
     previous = {k: os.environ.get(k) for k in ("TMP", "TEMP", "TMPDIR")}
     os.environ.update({k: str(work) for k in previous})
-    state = stage(lab, work, cfg)
-    for key, value in previous.items():
-        if value is None:
-            os.environ.pop(key)
-        else:
-            os.environ[key] = value
+    try:
+        state = stage(lab, work, cfg)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key)
+            else:
+                os.environ[key] = value
     os.environ.pop("VMTEST_AHK_CONFIG", None)
     os.environ.pop("VMTEST_ROSTESTS_CATALOG", None)
     if args.stage_only:
+        for key in ("native", "catalog", "desktop"):
+            if key in state:
+                name = {"native": "iso", "desktop": "desktop_iso"}.get(key, key)
+                print(f"{name} = {json.dumps(state[key])}")
         return 0
     with global_progress(work) as output:
+        if args.target == "w2k3":
+            return finish(output, desktop_runs(work, state, cfg["max_parallel"], inputs))
         native = pytest_run(work, "native", ["tests/test_rostests.py"], VMTEST_ROSTESTS_ISO=state["native"],
                             VMTEST_ROSTESTS_CATALOG=state["catalog"])
-        desktops = desktop_runs(work, state, cfg["max_parallel"], inputs)
+        desktops = desktop_runs(work, state, cfg["max_parallel"], inputs) if "desktop" in state else []
         return finish(output, [native, *desktops, host_run(work)])
 
 

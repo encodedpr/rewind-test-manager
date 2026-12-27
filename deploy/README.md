@@ -41,7 +41,7 @@ Use the same non-root account for the worker and viewer. Set the following varia
 
 Keep secrets in the protected files. Use trusted template settings without whitespace or shell or nginx metacharacters. The worker needs a private `worker.env` file at the deployment root containing `VMTEST_REPOSITORY=owner/repository` with the same name. Use a separate root and webhook secret for each repository.
 
-The optional worker settings are `VMTEST_WORKERS` (1–4, default 4), `VMTEST_BUILDER_IMAGE`, `VMTEST_BUILD_CPUS`, `VMTEST_BUILD_MEMORY`, `VMTEST_TEST_CPUS`, `VMTEST_TEST_MEMORY` and `VMTEST_FREE_KIB` (minimum free disk space before compiling). Set `VMTEST_VIEWER_MEMORY` in the Compose environment to change the viewer limit.
+The optional worker settings are `VMTEST_ARCH` (i386 or amd64), `VMTEST_WORKERS` (1–99, default 4, limited by two-digit guest IDs), `VMTEST_BUILDER_IMAGE`, `VMTEST_BUILD_CPUS`, `VMTEST_COMPILER_TMP_GIB` (default 0, temporary compiler files only), `VMTEST_BUILD_MEMORY`, `VMTEST_TEST_CPUS`, `VMTEST_TEST_MEMORY` and `VMTEST_FREE_KIB` (minimum free disk space before compiling). Budget test container memory for the configured guests plus QEMU and pytest overhead. Set `VMTEST_VIEWER_MEMORY` in the Compose environment to change the viewer limit.
 
 ## Installation and verification
 
@@ -73,3 +73,14 @@ The worker labels each build and test container with the job ID. It removes thos
 The worker records compiler and packaging output, including standard error, in `status/<job-id>.build.log`. The authenticated Build log link streams that file as plain text. Fetch, host and test runner logs remain private. Keep credentials out of build output.
 
 Time taken measures the worker interval from the first stage to completion. Total work includes that interval plus any recorded build time for reused media. A build inside the worker interval is counted once. For a prepared job, verify the ISO digest and revision before attaching its build log. Store the matching `sha` and an `attempts` array in `status/<job-id>.build.json`. Each attempt records UTC `started` and `ended` timestamps and its `outcome`. Only the recorded intervals contribute to reused build time. Idle gaps between attempts are excluded.
+
+### Retry failed native tests
+
+Use `--failed-from /ci/results/<run>/summary.json` with `scripts/run_isolated.py`
+inside the test container. Provide the matching ISO, catalog, revision and worker
+limit as for a full run. A retry excludes host checks and refuses a different
+revision or architecture. The global summary contains just the retried cases.
+
+Set `slow_cases` in `rostests.toml` to exact `executable.exe:test` names.
+The guest and host use `slow_guest_timeout_s` and `slow_case_timeout_s` for
+those cases. Repack the test CD after changing the selection or guest timeout.

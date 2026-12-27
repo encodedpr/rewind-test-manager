@@ -8,13 +8,21 @@ mode=${2:-full}
 [[ $sha =~ ^[0-9a-f]{40}$ && ( $mode == full || $mode == smoke ) && $# -le 3 ]] ||
     { echo "usage: build.sh SHA [smoke]" >&2; exit 2; }
 root=$(realpath ..)
-job="$PWD/jobs/$sha"
+arch=${VMTEST_ARCH:-i386}
+jobs="$PWD/jobs"
+case $arch in
+    i386) prefix=i686 ;;
+    amd64) prefix=x86_64; jobs+=/amd64 ;;
+    *) echo "Unsupported VMTEST_ARCH" >&2; exit 2 ;;
+esac
+test ! -L "$jobs"
+job="$jobs/$sha"
 repo="$root/reactos.git"
 test "$(git -C "$repo" rev-parse --verify "$sha^{commit}")" = "$sha"
 case $(findmnt -n -o FSTYPE -T "$PWD") in ramfs|tmpfs) exit 1;; esac
 test "$(df -Pk . | awk 'NR==2 {print $4}')" -gt "${VMTEST_FREE_KIB:-52428800}"
-mkdir -p jobs
-exec 9>"$PWD/jobs/$sha.lock"
+mkdir -p "$jobs"
+exec 9>"$jobs/$sha.lock"
 flock -n 9
 for path in "$job" "$job"/{source,source/.git,output}; do
     test ! -L "$path"
@@ -35,13 +43,13 @@ memory=${VMTEST_BUILD_MEMORY:-12g}
 run=(docker run --rm --network none --read-only --cap-drop ALL
      --security-opt no-new-privileges --user "$(id -u):$(id -g)"
      --cpus "$cpus" --memory "$memory" --memory-swap "$memory" --pids-limit 512
-     -e CMAKE_BUILD_PARALLEL_LEVEL="$cpus"
+     -e VMTEST_ARCH="$arch" -e PREFIX="$prefix" -e CMAKE_BUILD_PARALLEL_LEVEL="$cpus"
      -e TMPDIR=/tmp -e HOME=/tmp -v /tmp)
 if [[ $# == 3 ]]; then
     [[ $3 =~ ^[0-9a-f]{64}$ ]] || exit 2
     run+=(--label "vmtest.job=$3")
 fi
-record="$PWD/jobs/$sha.log"
+record="$jobs/$sha.log"
 {
     echo "$(date -u +%FT%TZ) $(hostname) $(id -un) $mode $sha $image"
     sha256sum build.sh Dockerfile gcc12.cmake
@@ -69,19 +77,36 @@ PY
 fi
 targets=(livecd bootcd modules/rostests/all)
 if [[ $mode == smoke ]]; then targets=(ws2_32); fi
+# Only the build container gets this mount. Docker releases it on exit.
+tmp_gib=${VMTEST_COMPILER_TMP_GIB:-0}
+[[ $tmp_gib =~ ^(0|[1-9][0-9]{0,2})$ ]] || exit 2
+compiler=()
+if (( tmp_gib )); then
+    compiler=(--tmpfs "/compiler-tmp:rw,nodev,nosuid,noexec,size=${tmp_gib}g,mode=1777"
+              -e VMTEST_COMPILER_TMP_GIB="$tmp_gib")
+fi
 # lwIP generates init.h and lwip.Doxyfile in the source tree.
-"${run[@]}" -v "$job/source:$job/source" -v "$job/source/.git:$job/source/.git:ro" \
+"${run[@]}" "${compiler[@]}" -v "$job/source:$job/source" -v "$job/source/.git:$job/source/.git:ro" \
     -v "$PWD/gcc12.cmake:/gcc12.cmake:ro" -v "$job/output:$job/output" \
     -w "$job" -e SHA="$sha" "$image" bash -ec '
     test "$(git -C source rev-parse HEAD)" = "$SHA"
-    df -hT "$TMPDIR" output
+    for path in source output; do
+        case $(findmnt -n -o FSTYPE -T "$path") in tmpfs|ramfs) exit 1;; esac
+    done
+    df -hT "$TMPDIR" source output
     case $(findmnt -n -o FSTYPE -T "$TMPDIR") in tmpfs|ramfs) exit 1;; esac
-    i686-w64-mingw32-gcc --version
+    "$PREFIX"-w64-mingw32-gcc --version
     # GCC 12 crashes in the dominator pass on UCRT winapi_thunks.cpp.
     cmake -S source -B output -G Ninja -DCMAKE_TOOLCHAIN_FILE=toolchain-gcc.cmake \
         -DCMAKE_CXX_FLAGS=-fno-tree-dominator-opts \
         -DCMAKE_PROJECT_REACTOS_INCLUDE=/gcc12.cmake \
-        -DARCH=i386 -DCMAKE_BUILD_TYPE=Debug -DENABLE_ROSTESTS:BOOL=ON
+        -DARCH="$VMTEST_ARCH" -DCMAKE_BUILD_TYPE=Debug -DENABLE_ROSTESTS:BOOL=ON
+    if [[ -n ${VMTEST_COMPILER_TMP_GIB:-} ]]; then
+        export TMPDIR=/compiler-tmp
+        test "$(findmnt -n -o FSTYPE -T "$TMPDIR")" = tmpfs
+        test "$(findmnt -bn -o SIZE -T "$TMPDIR")" = "$((VMTEST_COMPILER_TMP_GIB << 30))"
+        df -hT "$TMPDIR"
+    fi
     cmake --build output --target "$@" -- -k 12
 ' build "${targets[@]}"
 if [[ $mode == smoke ]]; then exit 0; fi

@@ -19,9 +19,11 @@ def test_merge_links_and_recounts_cases(tmp_path):
     prior, _ = report(tmp_path, "def test_first(): pass\ndef test_second(): pass")
     first, a = report(tmp_path, "def test_first(): print('log contents')")
     second, b = report(tmp_path, """
-def test_second(case_evidence):
+def test_second(case_evidence, request):
     (case_evidence / "final image.png").write_bytes(b"screen")
-    (case_evidence / "com1-case.log").write_bytes(b"debug message")
+    from vmtest.live import write_case_debug
+    row = request.config.pluginmanager.get_plugin("vmtest-results").cases[request.node]
+    write_case_debug(case_evidence, b"boot " * 7000, b"debug message", row)
     assert False
 test_second.application_case = "ReactOS/Paint", "1.SaveScreenShot"
 """, expected=1)
@@ -48,8 +50,11 @@ test_second.application_case = "ReactOS/Paint", "1.SaveScreenShot"
     assert one["source_id"] == two["source_id"] == 1
     assert "log contents" in (out / one["stdout"]).read_text()
     assert (out / two["screenshots"][0]).read_bytes() == b"screen"
-    assert (out / two["serial"]).read_bytes() == b"debug message"
-    assert two["during_test"]["serial"] == [0, 13]
+    assert (out / two["serial"]).read_bytes() == b"boot " * 7000 + b"debug message"
+    assert two["during_test"]["serial"] == [35000, 35013]
+    page = (out / two["html"]).read_text(encoding="utf8")
+    assert 'boot <mark>debug message</mark>' in page
+    assert f'href="{two["serial"]}">Open full file' in page
     assert 'final%20image.png' in (out / two["html"]).read_text(encoding="utf8")
     for file in out.glob("*.html"):
         for href in re.findall(r'(?:src|href)="([^"]+)"', file.read_text(encoding="utf8")):
@@ -128,3 +133,16 @@ def test_merge_preserves_collection_errors(tmp_path):
     data = json.loads((out / "summary.json").read_text(encoding="utf8"))
     assert data["status"] == "failed" and data["exit_code"] == 2
     assert "collection issue" in (out / data["collection_errors"][0]).read_text(encoding="utf8")
+
+
+def test_missing_apps_stay_with_their_workers_single_baseline():
+    from vmtest.report import snapshot_runs
+    base = dict(module="tests/test_ahk.py", suite="Demo", test="test_setup", target="ws2003", source_run="a")
+    cases = [dict(base, id=1, outcome="skipped"), dict(base, id=2, outcome="passed",
+                 snapshot_kind="installed", snapshot_id="f"*64)]
+    data = dict(run_id="combined", cases=cases, collection_errors=[],
+                sessions={"a": dict(started_utc="2026-01-01T00:00:00+00:00", duration_s=1)})
+    assert [part["case_ids"] for part in snapshot_runs(data)] == [[1, 2]]
+    assert "snapshot_id" not in cases[0]
+    cases.append(dict(cases[1], id=3, snapshot_id="a"*64))
+    assert len(snapshot_runs(data)) == 3

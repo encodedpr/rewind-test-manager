@@ -73,12 +73,12 @@ def test_private_catalog_path(image, harness, monkeypatch):
 
 def test_preflight_blocks_inherited_guests(image, harness, monkeypatch):
     monkeypatch.setattr(job, "pytest_run", lambda *a, **kw: pytest.fail("started a guest"))
-    assert job.main([str(image), "--workers", "2", "--preflight"]) == 0
+    assert job.main([str(image), "--workers", "10", "--preflight"]) == 0
     assert not any(k in os.environ for k in ("VMTEST_TARGET", "VMTEST_DISPOSABLE",
                                             "VMTEST_AHK_ISO", "VMTEST_ROSTESTS_ISO"))
     assert not os.environ.get("PYTEST_ADDOPTS")
     cfg = job.native_settings()
-    assert cfg["native_dirs"] == [] and cfg["max_parallel"] == 2 and cfg["screenshot_on_failure"] is False
+    assert cfg["native_dirs"] == [] and cfg["max_parallel"] == 10 and cfg["screenshot_on_failure"] is False
     record, = (harness / "results").glob("isolated-*/stage.json")
     data = json.loads(record.read_text())
     assert data["native_cases"] == 2 and data["coverage"] == "incomplete"
@@ -119,3 +119,30 @@ def test_no_private_inputs():
     assert "test_native_env" in page and "test_no_private_inputs" in page
     assert "location.reload" not in page
     assert all((report.parent / source).parent.name in page for source in data["sources"])
+
+
+def test_amd64_preflight_and_cross_arch_rejection(image, harness):
+    for file in ("catalog.json", "build.json"):
+        path = image.with_name(file)
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), arch="amd64")))
+    assert job.main([str(image), "--preflight", "--workers", "3"]) == 0
+    cfg = job.native_settings()
+    assert cfg["arch"] == "amd64" and cfg["cpu"] == "qemu64" and cfg["qemu"].endswith("qemu-system-x86_64")
+    assert cfg["max_parallel"] == 3
+    with pytest.raises(ValueError, match="arch"):
+        job.verify(image, dict(cfg, arch="i386"))
+
+
+def test_failed_only_is_pinned_to_native_revision(tmp_path):
+    path = tmp_path / "summary.json"
+    row = dict(nodeid="tests/test_rostests.py::Test_sample::test_one", outcome="failed",
+               reactos_commit="a"*40, target="reactos", native_selected=True)
+    path.write_text(json.dumps({"cases": [row, dict(row, outcome="passed"), dict(row, native_selected=False)]}))
+    assert job.failed_nodes(path, "a"*40, "i386") == [row["nodeid"]]
+    with pytest.raises(ValueError):
+        job.failed_nodes(path, "b"*40, "i386")
+    with pytest.raises(ValueError):
+        job.failed_nodes(path, "a"*40, "amd64")
+    path.write_text(json.dumps({"cases": [dict(row, nodeid="--help")]}))
+    with pytest.raises(ValueError):
+        job.failed_nodes(path, "a"*40, "i386")

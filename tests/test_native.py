@@ -70,7 +70,7 @@ def test_guest_has_only_a_private_blank_disk(monkeypatch, tmp_path):
         commands.append(cmd)
         return nullcontext(SimpleNamespace(poll=lambda: 0, stdin=monitor))
     monkeypatch.setattr(rostests.subprocess, "run", convert)
-    monkeypatch.setattr(rostests, "verify_fat32", lambda *a: None)
+    monkeypatch.setattr(rostests, "verify_disk", lambda *a: "FAT32")
     monkeypatch.setattr(rostests.subprocess, "Popen", start)
     monkeypatch.setattr(rostests, "vm_slot", lambda *args: nullcontext(lambda: None))
     with rostests.boot_tests(image, work):
@@ -130,7 +130,7 @@ def native_drop(tmp_path, monkeypatch, local_catalog):
     config = tmp_path / "local.toml"
     config.write_text(f"[rostests]\nnative_dirs=['{tmp_path}']\n")
     monkeypatch.setenv("VMTEST_ROSTESTS_CONFIG", str(config))
-    monkeypatch.setattr(rostests, "linked_tests", lambda data: ["alpha", "-hidden"])
+    monkeypatch.setattr(rostests, "linked_tests", lambda data, arch: ["alpha", "-hidden"])
     folder = tmp_path / "nested"
     folder.mkdir()
     return folder
@@ -161,7 +161,7 @@ def test_reject_bad_drop_tables(native_drop, monkeypatch):
     from vmtest import rostests
     (native_drop / "bad.exe").touch()
     for names in ([], ["a", "-a"], ["a b"], ["x" * 128]):
-        monkeypatch.setattr(rostests, "linked_tests", lambda data: names)
+        monkeypatch.setattr(rostests, "linked_tests", lambda data, arch: names)
         with pytest.raises(ValueError, match="bad.exe"):
             rostests.catalog()
 
@@ -296,11 +296,14 @@ def test_restore_starts_after_previous_debug_and_discards_stale_bytes(tmp_path, 
         guest.settimeout(1)
         stream = Dispatch(tmp_path, None, host)
         monkeypatch.setattr(stream, "monitor", commands.append)
-        stream.start(2)
+        stream.cfg.update(slow_cases=["demo.exe:slow"], slow_case_timeout_s=210, case_timeout_s=100)
+        stream.start(2, "demo.exe:slow")
+        assert 208 < stream.deadline - time.monotonic() <= 210
         assert not commands and guest.recv(4) == dispatch_request(2)
         log.write_bytes(b"old log\nkdb:>")
         guest.sendall(b"stale")
-        stream.start(4)
+        stream.start(4, "demo.exe:fast")
+        assert 98 < stream.deadline - time.monotonic() <= 100
         assert commands == ["loadvm ready", "cont"]
         assert stream.offset == log.stat().st_size
         assert guest.recv(4) == dispatch_request(4)
@@ -325,6 +328,9 @@ def test_incomplete_native_case_keeps_its_debug_bytes():
     data = b"pre\nVMTEST-BEGIN 20\nbefore crash\n"
     assert case_debug(data, 20, partial=True) == b"before crash\n"
     assert case_debug(data, 2, partial=True) is None
+    stuck = data + b"kdb:> VMTEST-BEGIN 21\r\nnext list\r\nVMTEST-END 21\r\n"
+    assert case_debug(stuck, 20, partial=True) == b"before crash\nkdb:> "
+    assert case_debug(stuck, 20) is None
 
 
 @pytest.mark.parametrize("listed,ended", [(False, True), (True, False), (True, True)])
@@ -501,6 +507,7 @@ def test_native_failure_never_dumps_screen(tmp_path, monkeypatch):
     stream = Mock(spec=native.Dispatch)
     stream.cfg = dict(screenshot_on_failure=True, debug_timeout_s=1)
     stream.offset = 0
+    stream.boot_debug = b""
     (tmp_path / "boot.log").write_bytes(b"VMTEST-BEGIN 2\ntext\nVMTEST-END 2\n")
     monkeypatch.setattr(native, "capture_case", Mock(side_effect=EOFError("broken capture")))
     with pytest.raises(EOFError):
@@ -518,7 +525,7 @@ def test_build_discovery_uses_linked_table_for_new_suite_names(tmp_path, monkeyp
         path.write_bytes(exe.encode())
         files["reactos/bin/" + exe] = path
     monkeypatch.setattr(rostests, "media", lambda _: files)
-    def read(data):
+    def read(data, arch):
         if data == b"helper.exe":
             raise KeyError(b".test")
         return ["first", "next", "-hidden"]
@@ -526,3 +533,84 @@ def test_build_discovery_uses_linked_table_for_new_suite_names(tmp_path, monkeyp
     registry = rostests.generate(tmp_path)
     assert "helper.exe" not in registry["suites"]
     assert rostests.visible_cases(registry)[-2:] == ["new_suite.exe:first", "new_suite.exe:next"]
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_case_log_includes_boot_and_only_selected_debug(tmp_path, monkeypatch, ended):
+    import test_rostests as native
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    boot = b"guest boot\r\n"
+    data = boot + b"VMTEST-BEGIN 2\nprevious\nVMTEST-END 2\nVMTEST-BEGIN 3\nlisting\nVMTEST-END 3\n"
+    data += b"VMTEST-BEGIN 4\nchosen\n" + (b"VMTEST-END 4\n" if ended else b"")
+    data += b"VMTEST-BEGIN 5\nnext\nVMTEST-END 5\n"
+    (tmp_path / "boot.log").write_bytes(data)
+    stream = SimpleNamespace(cfg={"debug_timeout_s": 0})
+    monkeypatch.setattr(native, "capture_case", Mock(side_effect=EOFError("broken capture")))
+    with pytest.raises(EOFError):
+        native.run_case((stream, "build", tmp_path, {"n.exe:t": 4}), None, tmp_path, "n.exe", "t")
+    assert (tmp_path / "com1-case.log").read_bytes() == boot + b"chosen\n"
+
+
+def test_allow_ntfs_only_on_server_2003(monkeypatch, tmp_path):
+    from vmtest.hv import fat32
+    boot = bytearray(512)
+    boot[3:11] = b"NTFS    "
+    mbr = bytearray(512)
+    mbr[450] = 7
+    mbr[454] = 63
+    boot[510:] = mbr[510:] = b"\x55\xaa"
+    def dd(args, **kwargs):
+        from pathlib import Path
+        Path(next(a[3:] for a in args if a.startswith("of="))).write_bytes(mbr if "skip=0" in args else boot)
+    monkeypatch.setattr(fat32.subprocess, "run", dd)
+    assert fat32.verify_disk(tmp_path, "tool", 10, "ws2003") == "NTFS"
+    with pytest.raises(ValueError, match="FAT32"):
+        fat32.verify_disk(tmp_path, "tool", 10, "reactos")
+    boot[3] = 0
+    with pytest.raises(ValueError):
+        fat32.verify_disk(tmp_path, "tool", 10, "ws2003")
+
+
+def test_kdb_backtrace_handles_paging_and_assertion(tmp_path):
+    from types import SimpleNamespace
+    from vmtest.hv.rostests import check_debugger, GuestDebuggerStop
+    log = tmp_path / "boot.log"
+    log.write_bytes(b"Break Once (boipt)? \r\nkdb:> ")
+    commands = []
+    def send(command):
+        commands.append(command.split()[1])
+        response = {2: b"Frames:\n<auto>\nkdb:> ", 5: b"bt\nFrames:\n<one>\n--- Press q to abort,",
+                    6: b"<two>\nkdb:> "}.get(len(commands), b"")
+        with log.open("ab") as f:
+            f.write(response)
+    proc = SimpleNamespace(stdin=SimpleNamespace(write=send, flush=lambda: None),
+                           kdb_log=log, kdb_timeout=2, kdb_delay=0.001)
+    with pytest.raises(GuestDebuggerStop, match="backtrace captured"):
+        check_debugger(log.read_bytes(), proc)
+    assert commands == [b"o", b"ret", b"b", b"t", b"ret", b"spc"]
+    assert b"<two>" in log.read_bytes()
+
+
+def test_qemu_windows_com1_framing():
+    from vmtest.live import case_debug
+    assert case_debug(b"VMTEST-BEGIN 2\r\r\nfault\r\r\nVMTEST-END 2\r\r\n", 2) == b"fault\r\r\n"
+
+
+def test_amd64_pointer_table_keeps_high_address_bits():
+    import struct
+    from vmtest.rostests import linked_tests
+    data = bytearray(800)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 128)
+    struct.pack_into("<4sHHIIIHH", data, 128, b"PE\0\0", 0x8664, 2, 0, 0, 0, 240, 0)
+    base = 0x140000000
+    struct.pack_into("<H", data, 152, 0x20b)
+    struct.pack_into("<Q", data, 176, base)
+    struct.pack_into("<8sIIII", data, 392, b".test", 32, 4096, 32, 512)
+    struct.pack_into("<8sIIII", data, 432, b".rdata", 32, 8192, 32, 640)
+    struct.pack_into("<QQ", data, 528, base + 8192, base + 128)
+    data[640:646] = b"hello\0"
+    assert linked_tests(data, "amd64") == ["hello"]
+    with pytest.raises(ValueError, match="architecture"):
+        linked_tests(data, "i386")

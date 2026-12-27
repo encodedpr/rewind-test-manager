@@ -35,6 +35,6 @@ def validate_keys(keys):
 
 
 def output_dir(tool, name):
-    root = config.REPO_ROOT / "results"
-    root.mkdir(exist_ok=True)
+    root = config.results_dir(config.REPO_ROOT)
+    root.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=f"{tool}-{name}-", dir=root))

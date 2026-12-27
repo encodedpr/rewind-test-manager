@@ -1,4 +1,4 @@
-"""Assemble a private i386 test CD without changing the stock ReactOS build."""
+"""Assemble a private test CD without changing the stock ReactOS build."""
 import argparse
 import hashlib
 import json
@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vmtest.config import native_settings
-from vmtest.rostests import SMOKE, build_identity, catalog, media, select_cases, visible_cases
+from vmtest.rostests import SMOKE, build_arch, build_identity, catalog, media, pe_header, select_cases, visible_cases
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "guest" / "runner.c"
 
@@ -79,6 +79,11 @@ def desktop_assets(apps, media_dir):
 def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=None, media_dir=None,
          reuse=False):
     settings = native_settings()
+    arch = settings["arch"]
+    if arch != build_arch(stock) or arch != build_arch(tests):
+        raise ValueError("ReactOS, tests and configuration must use the same architecture")
+    if ahk and arch != "i386":
+        raise ValueError("Application packages require an i386 desktop")
     os_id, commit = build_identity(stock)
     tests_id, test_commit = build_identity(tests)
     if commit != test_commit:
@@ -86,10 +91,12 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
     if not ahk and "ENABLE_ROSTESTS:BOOL=ON" not in (tests / "CMakeCache.txt").read_text():
         raise ValueError("Configure the test build with ENABLE_ROSTESTS=ON")
     mkisofs = stock / "host-tools/bin/mkisofs"
-    compiler = "i686-w64-mingw32-gcc"
+    compiler = "x86_64-w64-mingw32-gcc" if arch == "amd64" else "i686-w64-mingw32-gcc"
     if not mkisofs.is_file():
         mkisofs = mkisofs.with_suffix(".exe")
-        compiler = "gcc"
+        if arch == "i386":
+            compiler = "gcc"
+    compiler = settings["compiler"] or compiler
     entries = (stock / "boot/livecd.Debug.lst").read_text().splitlines()
     native = {}
     if not ahk:
@@ -97,6 +104,8 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
             # The stock list already contains the test files we select below.
             entries = [line for line in entries if not line.startswith("reactos/bin/")]
         registry = catalog()
+        if registry.get("arch", "i386") != arch:
+            raise ValueError("Unexpected catalog architecture")
         if registry.get("reactos_commit") != test_commit:
             raise ValueError("Set VMTEST_ROSTESTS_CATALOG to a catalog generated for this revision")
         if all_visible:
@@ -139,9 +148,9 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         inputs.update({p.name: p for p in sources})
         if ahk:
             inputs["title.c"] = LAUNCHER.with_name("title.c")
-        recipe = [os_id, tests_id, commit, settings["baud"], ahk, all_visible]
+        recipe = [arch, compiler, os_id, tests_id, commit, settings["baud"], ahk, all_visible]
         if not ahk:
-            recipe.extend([settings["guest_timeout_s"], selected])
+            recipe.extend([settings["guest_timeout_s"], settings["slow_guest_timeout_s"], settings["slow_cases"], selected])
         base_entries = entries.copy()
         cache_key = input_key(base_entries, inputs, recipe)
         record_path = out / (cache_key + ".json")
@@ -155,16 +164,20 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
     if not ahk:
         lines = [f"#define VMTEST_TIMEOUT_MS {settings['guest_timeout_s'] * 1000}UL",
                  f"#define VMTEST_BAUD {settings['baud']}UL",
-                 "static struct { char exe[128], list[160], command[256]; } cases[] = {"]
+                 "static struct { char exe[128], list[160], command[256]; DWORD timeout; } cases[] = {"]
         for case in selected:
             exe, name = case.split(":")
             flag = "--list-all" if exe == "kmtest.exe" else "--list"
-            lines.append(f'    {{"{exe}", "{exe} {flag}", "{exe} {name}"}},')
+            slow = case in settings["slow_cases"]
+            timeout = settings["slow_guest_timeout_s" if slow else "guest_timeout_s"]
+            lines.append(f'    {{"{exe}", "{exe} {flag}", "{exe} {name}", {timeout * 1000}UL}},')
         if all_visible:
             lines.insert(0, "#define VMTEST_DISPATCH 1")
         (out / "cases.h").write_text("\n".join(lines + ["};", ""]), encoding="ascii")
     subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", "-I", out, "-o", runner, *sources,
                     *(["-lgdi32", "-lshell32", "-luser32", "-ladvapi32"] if ahk else [])], check=True)
+    if arch == "amd64" and pe_header(runner.read_bytes())[1] != arch:
+        raise ValueError("Wrong launcher architecture")
     (out / "freeldr.ini").write_text(fr"""[FREELOADER]
 DefaultOS=LiveImg_Debug
 TimeOut=0
@@ -207,7 +220,7 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
     for path in [*files.values(), *sources, iso, *([] if ahk else [out / "cases.h"])]:
         with path.open("rb") as f:
             hashes[path.name] = hashlib.file_digest(f, "sha256").hexdigest()
-    record = dict(reactos=os_id, tests=tests_id, reactos_commit=commit, sha256=hashes)
+    record = dict(arch=arch, reactos=os_id, tests=tests_id, reactos_commit=commit, sha256=hashes)
     if ahk:
         record["assets"] = {}
         for key, path in assets.items():
@@ -220,7 +233,8 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
             hashes[exe] = registry["drops"][exe]["sha256"]
         record["cases"] = selected
         record["dispatch"] = all_visible
-        record["guest_timeout_s"] = settings["guest_timeout_s"]
+        for key in ("guest_timeout_s", "slow_guest_timeout_s", "slow_cases"):
+            record[key] = settings[key]
         record["baud"] = settings["baud"]
     (out / "build.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     if reuse:

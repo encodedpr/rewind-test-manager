@@ -20,12 +20,20 @@ def stop_containers(job):
         subprocess.run(["docker", "rm", "-fv", *ids], check=True, timeout=90)
 
 
+def build_root(arch):
+    if arch not in ("i386", "amd64"):
+        raise ValueError("VMTEST_ARCH must be i386 or amd64")
+    return Path("build/jobs") / ("amd64" if arch == "amd64" else "")
+
+
 def cleanup(marker):
-    job, sha = marker.read_text(encoding="ascii").split()
+    job, sha, *extra = marker.read_text(encoding="ascii").split()
+    if len(extra) > 1:
+        raise ValueError("Invalid worker marker")
+    build = build_root(extra[0] if extra else "i386") / sha
     if not re.fullmatch("[a-f0-9]{64}", job) or not re.fullmatch("[a-f0-9]{40}", sha):
         raise ValueError("Invalid worker marker")
     stop_containers(job)
-    build = Path("build/jobs", sha)
     for path in (build / "cd", build / "output", Path("tmp", job)):
         if path.resolve() != path.absolute():
             raise ValueError("Refusing linked work directory")
@@ -74,9 +82,11 @@ def freeze_runner(root, scratch):
 def main():
     root = Path.cwd()
     repository = validate_repository(os.getenv("VMTEST_REPOSITORY"))
+    arch = os.getenv("VMTEST_ARCH", "i386")
+    builds = root / build_root(arch)
     limit = int(os.getenv("VMTEST_WORKERS", "4"))
-    if not 1 <= limit <= 4:
-        raise ValueError("VMTEST_WORKERS must be between 1 and 4")
+    if not 1 <= limit <= 99:
+        raise ValueError("VMTEST_WORKERS must be between 1 and 99")
     uid, gid = os.getuid(), os.getgid()
     if not uid or not gid:
         raise ValueError("Run the worker under an unprivileged account")
@@ -117,7 +127,7 @@ def main():
             phase = "Preparation"
             key = receipt.stem
             with marker.open("x", encoding="ascii") as stream:
-                stream.write(f"{key} {sha}")
+                stream.write(f"{key} {sha} {arch}")
             try:
                 if receipt.parent != manual:
                     phase = "Fetch"
@@ -125,7 +135,7 @@ def main():
                     run("git", "-C", "reactos.git", "fetch", "--depth=1", "--no-tags",
                         f"https://github.com/{repository}.git", sha)
                     phase = "Build"
-                    update("Building i386")
+                    update(f"Building {arch}")
                     # Only the compiler/packaging phase belongs in the viewer.
                     with status.with_suffix(".build.log").open("xb") as output:
                         subprocess.run(["bash", "build/build.sh", sha, "full", key],
@@ -148,12 +158,12 @@ def main():
                         "--cpus=" + os.getenv("VMTEST_TEST_CPUS", "6"), f"--memory={memory}",
                         f"--memory-swap={memory}", "--pids-limit=512",
                         "-v", f"{runner}:/ci:ro", "-v", f"{root}/ci/results:/ci/results",
-                        "-v", f"{root}/build/jobs/{sha}:/job:ro", "-v", f"{work}:/scratch",
+                        "-v", f"{builds}/{sha}:/job:ro", "-v", f"{work}:/scratch",
                         "-e", "TMPDIR=/scratch", "-e", "HOME=/scratch", "-e", f"VMTEST_JOB_ID={receipt.stem}", "-w", "/ci",
                         os.getenv("VMTEST_BUILDER_IMAGE", "ros-vm-builder:i386"),
                         "python3", "-u", "-B", "scripts/run_isolated.py",
                         "/job/cd/rostests.iso", "--catalog", "/job/catalog.json", "--revision", sha,
-                        "--workers", str(slots))
+                        "--max-workers", str(limit), "--workers", str(slots))
                 except subprocess.CalledProcessError as exc:
                     # pytest returns 1 for completed runs with failures.
                     if exc.returncode != 1 or not (work / "reported").is_file():

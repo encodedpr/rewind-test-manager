@@ -16,23 +16,24 @@ import pytest
 
 from .drivers.capture import capture_case
 from .history import compare_runs
-from .html_report import PRODUCT, test_kind
+from .html_report import PRODUCT, report_group, test_kind
 from .rostests import boot_commit
 from .runners import runner_info, runner_label
 from .run_index import write_index
+from .config import results_dir, native_settings
 
 
-def _target(item):
+def _target(item, native=None):
     if "ahk_guest" in item.fixturenames:
         from .applications import installed_settings
         return (installed_settings() or {}).get("target", "reactos")
     if "rostests_guest" in item.fixturenames:
-        return "reactos"
+        return native or ("reactos-amd64" if native_settings()["arch"] == "amd64" else "reactos")
     if "installer" in item.fixturenames:
         params = item.callspec.params if hasattr(item, "callspec") else {}
         return params.get("installer", "reactos")
     if "observed" in item.fixturenames or {"target", "run_dir"}.issubset(item.fixturenames):
-        return "router (unresolved)"
+        return os.getenv("VMTEST_TARGET") or "unselected"
     return "host"
 
 
@@ -93,14 +94,14 @@ class RunSummary:
         self.batch = None
         if re.fullmatch(r"run-global-[a-zA-Z0-9_-]+", batch):
             from .history import _local
-            folder = root / "results" / batch
+            folder = results_dir(root) / batch
             if folder.is_dir() and _local(folder, directory=True):
                 self.batch = folder
 
     @cached_property
     def directory(self):
-        results = self.root / "results"
-        results.mkdir(exist_ok=True)
+        results = results_dir(self.root)
+        results.mkdir(parents=True, exist_ok=True)
         return Path(tempfile.mkdtemp(prefix=self.started.strftime("run-%Y%m%d-%H%M%S-"), dir=results))
 
     @cached_property
@@ -110,12 +111,15 @@ class RunSummary:
         return LiveProgress(self.directory, len(self.cases), self.batch)
 
     def pytest_collection_finish(self, session):
+        native_target = None
         for number, item in enumerate(session.items, 1):
+            if native_target is None and "rostests_guest" in item.fixturenames:
+                native_target = _target(item)
             suite = item.cls.__qualname__ if item.cls else (
                 item.originalname if hasattr(item, "callspec") else "Functions")
             self.cases[item] = dict(id=number, nodeid=item.nodeid, module=item.nodeid.partition("::")[0],
                                     suite=suite, test=item.name,
-                                    target=_target(item), outcome="not_run", duration_s=0.0)
+                                    target=_target(item, native_target), outcome="not_run", duration_s=0.0)
             if "native_case" in item.fixturenames:
                 self.cases[item]["native_selected"] = True
             if native := getattr(item.obj, "rostest", None):
@@ -162,7 +166,7 @@ class RunSummary:
         row = self.cases[item]
 
         def receive(stream, *, case_id, target, name, build, command=None):
-            if target not in ("reactos", "ws2003") or not name or not build:
+            if target not in ("reactos", "reactos-amd64", "ws2003") or not name or not build:
                 raise ValueError("Specify a supported target, test name and build")
             row["target"] = target
             if command:
@@ -303,12 +307,15 @@ class RunSummary:
             row["test_kind"] = test_kind(row)
             kinds[row["test_kind"]][outcome] += 1
             targets[row["target"]][outcome] += 1
-            module = modules.setdefault(row["module"], dict(totals=Counter(), suites={}))
+            group, name = row["module"], row["suite"]
+            if group == "tests/test_rostests.py":
+                group, name = report_group(row)
+            module = modules.setdefault(group, dict(totals=Counter(), suites={}))
             module["totals"][outcome] += 1
-            suite = module["suites"].setdefault(row["suite"], dict(totals=Counter(), tests=[]))
+            suite = module["suites"].setdefault(name, dict(totals=Counter(), tests=[]))
             suite["totals"][outcome] += 1
             suite["tests"].append(row["id"])
-            suites[f"{row['module']}::{row['suite']}"] = suite["totals"]
+            suites[f"{group}::{name}"] = suite["totals"]
             totals[outcome] += 1
         if errors or totals["error"] or totals["failed"]:
             status = "failed"
@@ -349,6 +356,8 @@ def summarize_commits(data):
 
 
 def run_key(row):
+    if row["target"] == "unselected" and row["outcome"] == "skipped":
+        return "host", None, None, "host", None, ()
     kind = row.get("snapshot_kind", "host" if row["target"] == "host" else "unverified")
     snapshot = row.get("snapshot_id")
     config = ()
@@ -367,9 +376,21 @@ def snapshot_runs(data):
     sessions = data.get("sessions")
     if not sessions or not data["cases"] or data["collection_errors"]:
         return []
+    # A preflight skip never touched a guest. Keep it with the worker's single
+    # verified desktop in navigation without adding disk evidence to the case.
+    desktops = defaultdict(set)
+    for row in data["cases"]:
+        if row.get("snapshot_kind") == "installed" and row.get("snapshot_id"):
+            desktops[row["source_run"], row["target"]].add(run_key(row))
     groups = defaultdict(list)
     for row in data["cases"]:
-        groups[run_key(row)].append(row)
+        key = run_key(row)
+        if (row["module"] == "tests/test_ahk.py" and row["outcome"] == "skipped"
+                and key[3] == "unverified"):
+            matches = desktops[row["source_run"], row["target"]]
+            if len(matches) == 1:
+                key, = matches
+        groups[key].append(row)
     runs = []
     for (target, version, commit, kind, snapshot, _), rows in groups.items():
         parts = [sessions[name] for name in sorted({r["source_run"] for r in rows})]
@@ -452,7 +473,7 @@ def write_reports(directory, data):
             if serial and serial.is_file() and serial.resolve().is_relative_to(directory.resolve()):
                 row["serial"] = serial.relative_to(directory).as_posix()
                 if serial.name == "com1-case.log" and serial.stat().st_size:
-                    row.setdefault("during_test", {})["serial"] = [0, serial.stat().st_size]
+                    row.setdefault("during_test", {}).setdefault("serial", [0, serial.stat().st_size])
         steps = evidence / "steps.log"
         if steps.is_file() and steps.resolve().is_relative_to(directory.resolve()):
             row["steps"] = steps.relative_to(directory).as_posix()

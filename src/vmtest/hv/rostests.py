@@ -14,7 +14,7 @@ from pathlib import Path
 from ..config import native_settings
 from ..live import case_debug, worker_event
 from ..rostests import boot_commit
-from .fat32 import create_disk, verify_fat32
+from .fat32 import create_disk, verify_disk
 from .slots import vm_slot
 
 
@@ -22,9 +22,45 @@ class GuestDebuggerStop(OSError):
     """COM1 reached the kernel debugger before COM2 finished."""
 
 
-def check_debugger(tail):
+def _backtrace(proc, tail):
+    # /DEBUGPORT=COM1 routes output only. Our CDs use KDB's keyboard input.
+    deadline = time.monotonic() + proc.kdb_timeout
+    requested = frames = False
+    with proc.kdb_log.open("rb") as log:
+        log.seek(0, 2)
+        while time.monotonic() < deadline:
+            if b"--- Press q to abort," in tail:
+                keys = ("spc",)
+            elif b"kdb:>" not in tail:
+                time.sleep(proc.kdb_delay)
+                tail += log.read(65536)
+                frames |= requested and b"Frames:" in tail
+                continue
+            elif requested:
+                return frames
+            elif b"(boipt)?" in tail:
+                keys = ("o", "ret")  # Break once at the assertion prompt.
+            else:
+                keys = ("b", "t", "ret")
+                requested = True
+            tail = b""
+            for key in keys:
+                time.sleep(proc.kdb_delay)
+                proc.stdin.write(f"sendkey {key} 40\n".encode("ascii"))
+                proc.stdin.flush()
+    return False
+
+
+def check_debugger(tail, proc=None):
     if b"kdb:>" in tail or b"--- Press q to abort," in tail:
-        raise GuestDebuggerStop("Guest stopped in the ReactOS kernel debugger. See COM1 for the fault.")
+        captured = False
+        if getattr(proc, "kdb_log", None):
+            try:
+                captured = _backtrace(proc, tail)
+            except OSError:
+                pass  # A disconnected monitor must not mask the original guest fault.
+        status = "backtrace captured" if captured else "backtrace unconfirmed"
+        raise GuestDebuggerStop(f"Guest stopped in the ReactOS kernel debugger, {status}. See COM1.")
 
 
 class SerialReader:
@@ -40,6 +76,11 @@ class SerialReader:
             chunk = self.source.read(size)
             if chunk or self.proc.poll() is not None:
                 return chunk
+            log = Path(self.source.name).with_name("boot.log") if hasattr(self.source, "name") else None
+            if log and log.is_file():
+                with log.open("rb") as f:
+                    f.seek(max(0, f.seek(0, 2) - 1024))
+                    check_debugger(f.read(), self.proc)
             time.sleep(self.cfg["debug_poll_s"])
         raise TimeoutError("Timed out waiting for guest COM2 output")
 
@@ -56,6 +97,8 @@ class Dispatch:
         self.root, self.proc, self.conn = root, proc, conn
         self.cfg = settings or native_settings()
         self.first = True
+        log = root / "boot.log"
+        self.boot_debug = log.read_bytes() if log.is_file() else b""
 
     def monitor(self, command):
         with (self.root / "qemu.log").open("rb") as log:
@@ -86,11 +129,12 @@ class Dispatch:
         except BlockingIOError:
             pass
 
-    def start(self, number):
+    def start(self, number, case=None):
         self.restore()
         self.conn.settimeout(self.cfg["serial_poll_s"])
         self.offset = (self.root / "boot.log").stat().st_size
-        self.deadline = time.monotonic() + self.cfg["case_timeout_s"]
+        slow = case in self.cfg.get("slow_cases", ())
+        self.deadline = time.monotonic() + self.cfg["slow_case_timeout_s" if slow else "case_timeout_s"]
         for byte in dispatch_request(number):
             self.conn.sendall(bytes([byte]))
             time.sleep(self.cfg["serial_byte_delay_s"])
@@ -105,7 +149,7 @@ class Dispatch:
                     tail = log.read()
                 if re.search(rb"VMTEST-ERROR \d+ process or pipe wait 1460\b", tail):
                     raise TimeoutError("Guest process or pipe wait exceeded its deadline")
-                check_debugger(tail)
+                check_debugger(tail, self.proc)
                 if b"VMTEST-ERROR" in tail:
                     raise OSError("Guest stopped: " + tail[-200:].decode("ascii", "replace"))
         raise TimeoutError("Native case deadline exceeded")
@@ -212,8 +256,8 @@ def boot_tests(iso, directory, *, ui_port=None, expected_sha256=None, dispatch=F
                 args = ["convert", "-f", "raw", "-O", "qcow2", str(raw)]
             subprocess.run([image_tool, *args, "scratch.qcow2"], cwd=directory,
                            check=True, timeout=cfg["disk_timeout_s"])
-    verify_fat32(directory, image_tool, cfg["disk_timeout_s"])
-    identity["disk_filesystem"] = "FAT32"
+    identity["disk_filesystem"] = verify_disk(directory, image_tool, cfg["disk_timeout_s"],
+                                              identity.get("target", "reactos"))
     manifest = directory / "media.json"
     manifest.write_text(json.dumps(identity, indent=2), encoding="utf-8")
     frames = directory / "frames.bin"
@@ -225,6 +269,9 @@ def boot_tests(iso, directory, *, ui_port=None, expected_sha256=None, dispatch=F
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
         try:
             spawned()
+            proc.kdb_log = directory / "boot.log"
+            proc.kdb_delay = cfg["debug_key_s"]
+            proc.kdb_timeout = cfg["trace_timeout_s"]
             # With a valid MBR the CD loader waits five seconds for a key.
             if not installed and baseline is None:
                 time.sleep(cfg["boot_delay_s"])

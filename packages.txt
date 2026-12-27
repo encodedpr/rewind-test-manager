@@ -1,0 +1,86 @@
+# SHA256 | exact guest filename | publisher or ReactOS HTTPS URL
+# - means manual supply only. Replace both dashes after verifying a source.
+8fe800a740fbe1beb1cfbd9ef73e413f5c18d1496741839399c1cefcaee3b211 | 7-Zip 4.65 Setup.exe | https://downloads.sourceforge.net/project/sevenzip/7-Zip/4.65/7z465.exe?use_mirror=netactuate
+1e2f2a8fb52d3972b9b65b8ad1bebb66965c47a2994f89b3d652c31e6f6e4c3c | 7zip_9.20_Setup.exe | https://www.7-zip.org/a/7z920.exe
+- | Abiword 2.6.4 Setup.exe | -
+- | Abiword 2.9.2 Setup.exe | -
+67d3ea2609e172e484c3d7d0f579b96d87223ad616960acd1f8ee48f63c6ab58 | Abyss Web Server X1 2.7 Setup.exe | https://aprelium.com/data/abwsx1-2-7.exe
+643af6714bd09d924fd5215306cb056740ff493774b9af5b66d635976570fef8 | Adobe Reader 7.1.0 Setup.exe | https://ardownload2.adobe.com/pub/adobe/reader/win/7x/7.1.0/enu/AdbeRdr710_en_US.exe
+- | Aida32 3.94.2 Setup.exe | -
+- | Audio Grabber 1.83 SE Setup.exe | -
+- | BitTorrent 7.7.27928 Setup.exe | -
+- | Diablo 2 Shareware 1.4.exe | -
+- | Diablo Demo 1.0.exe | -
+df61ee92d893b6ee034c9e970107bebf457da9ba5a20e96863f0e143c105278a | DosBlaster 2.5 Setup.exe | https://downloads.sourceforge.net/project/dosblaster/DosBlaster%202.5%20%28x86%29/Downloads/DosbasterSetup_2_5.exe?use_mirror=master
+ffa4023d00faef42fc20c3938e99672869f46cd803a308ab489ece91ebdbf45f | DOSBox 0.72 Setup.exe | https://downloads.sourceforge.net/project/dosbox/dosbox/0.72/DOSBox0.72-win32-installer.exe?use_mirror=master
+c149cb85f732beb95bf6564d72bdfdd9306f7050edfd9d2cd475420efe3b84fc | DOSBox 0.74 Setup.exe | https://downloads.sourceforge.net/project/dosbox/dosbox/0.74/DOSBox0.74-win32-installer.exe?use_mirror=sf-west-interserver-2
+fc1ee2dbd37ef18ec969a895a17f17cbac8d2447c28af73c87aa21de3af61100 | Double Commander 0.5.4 Setup.exe | https://downloads.sourceforge.net/project/doublecmd/OldFiles/DC%20for%20Windows%2032%20bit/Double%20Commander%200.5.4%20beta/doublecmd-0.5.4.i386-win32.exe?use_mirror=master
+- | FAR Manager 1.70.2087 Setup.exe | -
+9f053b1c54712668d9e7b6eb1caf57be14c63d0e4a68f8ccc462eec29ce7e442 | Filzip 3.0.6 Setup.exe | https://www.filzip.com/fz/release/3.06/fz306.exe
+b7ca35bdddb8e4adf099c62013e889efd0e0b0bbac90bb18c847f7632b214960 | Firefox 2.0.0.20 Setup.exe | https://archive.mozilla.org/pub/firefox/releases/2.0.0.20/win32/en-US/Firefox%20Setup%202.0.0.20.exe
+ef1650758ec3b0645e911219644294ad49e6ab3f5a97400e1fe72fb880ea73f7 | Firefox 3.0.11 Setup.exe | https://archive.mozilla.org/pub/firefox/releases/3.0.11/win32/en-US/Firefox%20Setup%203.0.11.exe
+- | Flash Player 10.3.183.25 Setup.exe | -
+- | Fox Audio Player 0.9.1 Setup.exe | -
+- | Foxit Reader 2.1.2023 Setup.exe | -
+b3d490dfd4e2284d40c06705ea6ddd2d8279b83571878d89cc2ab53f88c5e7fc | FreeBASIC 0.24.0 Setup.exe | https://downloads.sourceforge.net/project/fbc/Older%20versions/0.24.0/Binaries%20-%20Windows/FreeBASIC-0.24.0-win32.exe?use_mirror=master
+- | GlideWrapZbag 0.84c Setup.exe | -
+- | IrfanView 4.23 Setup.exe | -
+- | IrfanView Plugins 4.33 Setup.exe | -
+- | Java 6.25 Setup.exe | -
+3986e254acb8c61d2738164e2a7db48b623307688554a28319fd2dd3caa4da8d | K-Meleon 1.5.2 Setup.exe | https://downloads.sourceforge.net/project/kmeleon/k-meleon/1.5.2/K-Meleon1.5.2en-US.exe?use_mirror=master
+- | LBreakout2 2.4.1 Setup.exe | -
+- | LGeneral 1.1 Setup.exe | -
+- | LibreOffice 3.6.2 Setup.msi | -
+- | LMarbles 1.0.6 Setup.exe | -
+- | Microsoft Tahoma Font 1.0 Setup.exe | -
+32857e7b99254630f292b8f268fd60feb128b5dc5bd7e50f4c2c6baa5ea04eb3 | Microsoft Visual Basic 6.0 Common Controls Setup.exe | https://download.microsoft.com/download/3/a/5/3a5925ac-e779-4b1c-bb01-af67dc2f96fc/VisualBasic6-KB896559-v1-ENU.exe
+f9c678f8217e9d4f9647e8a1f6d89a7c26a57b9e9e00d39f7487493dd7b4e36c | Microsoft XML 3.0 Setup.msi | https://svn.reactos.org/packages/msxml3.msi
+edb705b2425adba3adfe627812d73fc879bfdcd75b432752c74c688291ee5726 | Miranda IM 0.10.0 unicode Setup.exe | https://storage.googleapis.com/google-code-archive-downloads/v2/code.google.com/miranda/miranda-im-v0.10.0-unicode.exe
+e7eb0068d526f40d3d6b378a7bdfeb4575276f6ea8825d021a47997ddff993dc | mIRC 6.35 Setup.exe | https://svn.reactos.org/packages/mirc635.exe
+- | mIRC_7.25_Setup.exe | -
+af6dc6c448fc7d6e804eb23918981919b228709ddb06d84194dd66167a4b823d | Mono .net Development Framework 2.11.2 Setup.exe | https://download.mono-project.com/archive/2.11.2/windows-installer/mono-2.11.2-gtksharp-2.12.11-win32-0.exe
+58e76178221e25e04609596a1253f2ba44f58bf4225ed9d6ade687dda6dad1eb | Mozilla Firefox 12.0 Setup.exe | https://archive.mozilla.org/pub/firefox/releases/12.0/win32/en-US/Firefox%20Setup%2012.0.exe
+- | MPC-HC.1.6.3.5626.x86_Setup.exe | -
+- | NET Framework 1.1 Setup.exe | -
+- | Net Framework 2.0 SP2 Setup.exe | -
+- | NET Framework 2.0.50727 Setup.exe | -
+- | Notepad Lite 3.3.1.0 Setup.exe | -
+8172f909a1e8a549f7a4bfca1dc0906f1e57b596adb6832785f222eef996b5d1 | Notepad++_6.1.2_Setup.exe | https://github.com/notepad-plus-plus/old-releases/releases/download/v6x-1/npp.6.1.2.Installer.exe
+- | Off By One Browser 3.5.d Setup.exe | -
+- | OllyDbg 1.10 Setup.exe | -
+c824f45fb4ec23a30773b0144407afcd101327ae714aa553d1d68e560e96f5ef | OpenTTD 1.2.2 Setup.exe | https://cdn.openttd.org/openttd-releases/1.2.2/openttd-1.2.2-windows-win32.exe
+- | Opera 9.64 Setup.exe | -
+- | Process_Explorer_15.3.exe | -
+6583701d5262d7dfcf85e93257982872d59cd69e884650e541ae5c1fb03086fa | PuTTY 0.62 Setup.exe | https://the.earth.li/~sgtatham/putty/0.62/x86/putty-0.62-installer.exe
+4b4cc5c35a5ce707fcb1c292ab7bf092c27684dd999a64801f10f8ecd4548456 | Python 3.2.3 Setup.msi | https://www.python.org/ftp/python/3.2.3/python-3.2.3.msi
+10f6fa492a370b738acaae8a7cf517826d93dd12b1509514eb0431dee40d26be | ReMooD 0.8a Setup.exe | https://master.dl.sourceforge.net/project/remood/ReMooD/0.8a/remoodsetup-win32_08a.exe
+b68b7bb280669764b29efdb65fb26e22de22a4081ee87baf5460ac369f85aecc | RosBE 2.0 Setup.exe | https://download.reactos.org/reactos/RosBE-Windows/i386/2.0/RosBE-2.0.exe
+6dc447f57dbde93f9b59ff4d4008b2cb6423671c9fb5804c531d4cbd4e93013b | Samba-TNG_0.5-RC1_Setup.exe | https://svn.reactos.org/packages/samba-tng.exe
+- | SciTE 1.77 Setup.exe | -
+- | SDL Mixer 1.2.12 Setup.exe | -
+- | SDL Runtime 1.2.15 Setup.exe | -
+1b844c05dd31376dd08a7491be39a6c800c189042fd071e0911f855c1d862611 | SeaMonkey 1.1.17 Setup.exe | https://archive.mozilla.org/pub/seamonkey/releases/1.1.17/seamonkey-1.1.17.en-US.win32.installer.exe
+- | Skype 5.9.0.114 Setup.exe | -
+20e02f145782364ba43531357d0a555168a6f04d3ca86909e47110a7342c1a13 | SMPlayer 0.6.9 Setup.exe | https://master.dl.sourceforge.net/project/smplayer/SMPlayer/0.6.9/smplayer-0.6.9-win32.exe
+- | STEAM 1.0 Setup.msi | -
+afa4c8602bdbef852f1a1ce40a0b977c422f4fa9ffe56521bd607cc8e27a1ac2 | SumatraPDF 2.1.1 Setup.exe | https://kjkpub.s3.amazonaws.com/sumatrapdf/rel/SumatraPDF-2.1.1-install.exe
+ac37a424af22e3d5f3224706145e827cd0b5102877e04998c8e96e540cca9ffb | Sunbird 0.9 Setup.exe | https://archive.mozilla.org/pub/calendar/sunbird/releases/0.9/win32/en-US/sunbird-0.9.en-US.win32.installer.exe
+- | Super Finder XT 1.6.3.2 Setup.exe | -
+- | TeamViewer_7.0_Setup.exe | -
+c5cfd176daf457e660b637250cf550b5ba28a780551a475473edb13fafa49436 | Thunderbird 2.0.0.18 Setup.exe | https://archive.mozilla.org/pub/thunderbird/releases/2.0.0.18/win32/en-US/Thunderbird%20Setup%202.0.0.18.exe
+c5d1b6e134cec2361811c3f48561e4bd727d2bee8fe983bc95b4598e76d32b46 | Tile World 1.3.0 Setup.exe | https://www.muppetlabs.com/~breadbox/pub/software/tworld/tworld-1.3.0-win32.exe
+- | Total Commander 8.0 Setup.exe | -
+dba084e9de47b510bfd39f82be7e9cebc0b68295a86b0ba8083212a5670a5c54 | TuxPaint 0.9.21c Setup.exe | https://master.dl.sourceforge.net/project/tuxpaint/tuxpaint/0.9.21c/tuxpaint-0.9.21c-win32-installer.exe
+- | UltraVNC 1.0.9.6.2 Setup.exe | -
+- | UniversalViewer 5.7.2.0 Setup.exe | -
+- | uTorrent 3.0.25406 Setup.exe | -
+- | VB6.0 Runtime-KB290887-X86 Setup.exe | -
+- | VC6RedistSetup_enu.exe | -
+- | Visual C++ 2005 SP1 Redistributable 7.1 Setup.exe | -
+- | Visual C++ 2008 SP1 Redistributable 8.0 Setup.exe | -
+afd20c08ebf2f73e0d1ad6a341699207728eacaa57ce8bb797fb4abb5aaf3166 | VLC 0.8.6i Setup.exe | https://download.videolan.org/pub/videolan/vlc/0.8.6i/win32/vlc-0.8.6i-win32.exe
+28359b1fe28c491868ced2b389c3827f08ae8735e8b909e2d5a0ef9320779f9d | VLC_Media_Player_2.0.3_Setup.exe | https://download.videolan.org/pub/videolan/vlc/2.0.3/win32/vlc-2.0.3-win32.exe
+697c584d21a87c9851a83e763ceff38d03e1916e1b0bda4ae5558dc8c92dd852 | WinBoard 4.2.7 Setup.exe | https://ftp.gnu.org/old-gnu/xboard/winboard/winboard-4_2_7.exe
+- | Windows Media Encoder 9.0 Setup.exe | -
+f1679f66bbecd746f00e855f8f65a745f4c93c95dedad85f5e9674a4355be25b | WinRAR 3.80 Setup.exe | https://www.rarlab.com/rar/wrar380.exe
+- | Word Viewer 2003 Setup.exe | -

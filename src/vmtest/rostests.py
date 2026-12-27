@@ -1,4 +1,4 @@
-"""Offline i386 rostests catalog. Set VMTEST_ROSTESTS_CATALOG to use a private --output file."""
+"""Offline i386 and AMD64 rostests catalog. Set VMTEST_ROSTESTS_CATALOG to use a private --output file."""
 import argparse
 import hashlib
 import json
@@ -65,9 +65,9 @@ def catalog():
             raise ValueError(f"Native test shadows a registered suite: {path}")
         data = path.read_bytes()
         try:
-            names = linked_tests(data)
+            names = linked_tests(data, registry.get("arch", "i386"))
         except (KeyError, ValueError, struct.error) as exc:
-            raise ValueError(f"Expected an i386 test executable with a .test table: {path}") from exc
+            raise ValueError(f"Expected a matching test executable with a .test table: {path}") from exc
         _check_names(path, names)
         suites[exe] = names
         registry["drops"][exe] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
@@ -77,17 +77,21 @@ def catalog():
 def plan(image, settings=None, *, requested=()):
     image = Path(image)
     manifest = json.loads(image.with_name("build.json").read_text(encoding="utf-8"))
-    for key in ("guest_timeout_s", "baud"):
+    for key in ("guest_timeout_s", "slow_guest_timeout_s", "slow_cases", "baud"):
         if settings and key in manifest and manifest[key] != settings[key]:
             raise ValueError(f"Rebuild the native CD to apply {key}")
     cases = manifest.get("cases", SMOKE)  # Original two-case CDs predate the cases field.
     digest = manifest["sha256"][image.name]
     registry = catalog()
     revision = registry.get("reactos_commit", "")
-    if (registry.get("arch") != "i386" or not isinstance(revision, str)
+    arch = registry.get("arch")
+    if (arch not in ("i386", "amd64") or arch != manifest.get("arch", "i386")
+            or arch != (settings or {}).get("arch", arch)):
+        raise ValueError("VMTEST_ROSTESTS_CATALOG, native CD and settings must use the same architecture")
+    if (not isinstance(revision, str)
             or not re.fullmatch("[0-9a-f]{40}", revision)
             or manifest.get("reactos_commit", revision) != revision):
-        raise ValueError("Set VMTEST_ROSTESTS_CATALOG to the i386 catalog for this CD revision")
+        raise ValueError("Set VMTEST_ROSTESTS_CATALOG to the matching catalog for this CD revision")
     packed = {case.partition(":")[0] for case in cases}
     for exe, drop in registry["drops"].items():
         if exe in packed and drop["sha256"] != manifest["sha256"].get(exe):
@@ -129,26 +133,35 @@ def media(build):
 
 def _sections(data, coff):
     machine, count, _, _, _, optional, _ = struct.unpack_from("<HHIIIHH", data, coff)
-    if machine != 0x14c:
-        raise ValueError("Expected i386 COFF")
+    if machine not in (0x14c, 0x8664):
+        raise ValueError("Expected i386 or AMD64 COFF")
     start = coff + 20 + optional
     for i in range(count):
         name, size, rva, raw, offset = struct.unpack_from("<8sIIII", data, start + i * 40)
         yield name.rstrip(b"\0"), rva, data[offset:offset + (size or raw)]
 
 
-def linked_tests(data):
-    """Read the actual START_TEST linker table, including entries absent from testlist.c."""
+def pe_header(data):
     if len(data) < 64 or data[:2] != b"MZ":
         raise ValueError("Expected a PE image")
     pe, = struct.unpack_from("<I", data, 60)
     if data[pe:pe+4] != b"PE\0\0":
         raise ValueError("Invalid PE header")
-    base, = struct.unpack_from("<I", data, pe + 52)
+    machine, = struct.unpack_from("<H", data, pe + 4)
+    return pe, {0x14c: "i386", 0x8664: "amd64"}[machine]
+
+
+def linked_tests(data, expected=None):
+    """Read the START_TEST pointer pairs without executing the guest image."""
+    pe, arch = pe_header(data)
+    if expected and arch != expected:
+        raise ValueError("Unexpected test executable architecture")
+    wide = arch == "amd64"
+    base, = struct.unpack_from("<Q" if wide else "<I", data, pe + (48 if wide else 52))
     sections = {name: (base + rva, raw) for name, rva, raw in _sections(data, pe + 4)}
     table = sections[b".test"][1]
     names = []
-    for address, function in struct.iter_unpack("<II", table):
+    for address, function in struct.iter_unpack("<QQ" if wide else "<II", table):
         if function:  # The first entry is the linker sentinel.
             for start, raw in sections.values():
                 if start <= address < start + len(raw):
@@ -160,17 +173,21 @@ def linked_tests(data):
     return names
 
 
-def kernel_tests(build):
-    # In the two i386 COFF objects TestList contains .rdata-relative name offsets.
+def kernel_tests(build, arch="i386"):
+    # In the two COFF objects TestList contains .rdata-relative name offsets.
     names = {}
     root = build / "modules/rostests/kmtests/CMakeFiles"
     for target in ("kmtest", "kmtest_drv"):
         obj = root / f"{target}.dir" / target / "testlist.c.obj"
         symbols = subprocess.check_output(["nm", obj], text=True)
-        pos = int(re.search(r"^([0-9a-fA-F]+) R _TestList$", symbols, re.M)[1], 16)
-        raw = next(data for name, _, data in _sections(obj.read_bytes(), 0) if name == b".rdata")
-        for i in range(pos, len(raw), 8):
-            offset, = struct.unpack_from("<I", raw, i)
+        pos = int(re.search(r"^([0-9a-fA-F]+) R _?TestList$", symbols, re.M)[1], 16)
+        blob = obj.read_bytes()
+        wide = arch == "amd64"
+        if struct.unpack_from("<H", blob)[0] != (0x8664 if wide else 0x14c):
+            raise ValueError("Unexpected kmtest architecture")
+        raw = next(data for name, _, data in _sections(blob, 0) if name == b".rdata")
+        for i in range(pos, len(raw), 16 if wide else 8):
+            offset, = struct.unpack_from("<Q" if wide else "<I", raw, i)
             if i != pos and not offset:
                 break
             if offset >= pos:
@@ -201,7 +218,19 @@ def build_identity(build):
     return version[1], commit[1]
 
 
+def build_arch(build):
+    cache = build / "CMakeCache.txt"
+    if cache.is_file():
+        match = re.search(r"^ARCH:[^=]+=(.+)$", cache.read_text(), re.M)
+        if match:
+            if match[1] not in ("i386", "amd64"):
+                raise ValueError("Unsupported ReactOS architecture")
+            return match[1]
+    return "i386"  # Older build fixtures predate the architecture field.
+
+
 def generate(build):
+    arch = build_arch(build)
     version, commit = build_identity(build)
     files = media(build)
     suites = {}
@@ -212,10 +241,10 @@ def generate(build):
         if exe == "kmtest.exe":
             if not path.is_file() or not files["reactos/bin/kmtest_drv.sys"].is_file():
                 raise ValueError("Build kmtest and its driver first")
-            names = kernel_tests(build)
+            names = kernel_tests(build, arch)
         else:
             try:
-                names = linked_tests(path.read_bytes())
+                names = linked_tests(path.read_bytes(), arch)
             except KeyError as exc:
                 if exc.args != (b".test",) or exe.endswith("test.exe"):
                     raise ValueError(f"Missing test table in {dest}") from exc
@@ -226,7 +255,7 @@ def generate(build):
         suites[exe] = names
     # Retain the order of the original two-case CD.
     first = {exe: suites[exe] for exe, _ in (case.split(":") for case in SMOKE)}
-    return {"build": version, "reactos_commit": commit, "arch": "i386", "suites": {**first, **suites}}
+    return {"build": version, "reactos_commit": commit, "arch": arch, "suites": {**first, **suites}}
 
 
 if __name__ == "__main__":

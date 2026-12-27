@@ -17,6 +17,9 @@ def test_router_opt_in(tmp_path, monkeypatch):
     monkeypatch.setenv("VMTEST_TARGET", "stock")
     assert not config.router_selected("stock")
     file.write_text("isolated_router=true\n" + file.read_text())
+    assert not config.router_selected("stock")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build/disc.iso").write_bytes(b"media")
     assert config.router_selected("stock")
     assert not config.router_selected("recovery")
     assert Path(config.load_target()[1]["iso"]) == tmp_path / "build/disc.iso"
@@ -29,7 +32,7 @@ def test_example_has_isolated_targets(monkeypatch):
     monkeypatch.setenv("VMTEST_TARGETS", str(example))
     for target in ("router", "stock", "gateway", "recovery", "mtu", "load", "speed", "forwarding"):
         monkeypatch.setenv("VMTEST_TARGET", target)
-        assert config.router_selected(target)
+        assert not config.router_selected(target)  # Unconfigured example ISO
         _, cfg = config.load_target()
         assert cfg["hypervisor"] == "qemu" and cfg["forwarding"] == (target not in ("router", "stock"))
         assert "qemu_args" not in cfg

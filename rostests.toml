@@ -1,6 +1,8 @@
 # Offline by default. Use VMTEST_ROSTESTS_CONFIG for local path overrides.
 [rostests]
-# Dedicated i386 test executable trees, relative to the repository or absolute.
+arch = "i386"
+compiler = "" # Empty selects the corresponding MinGW compiler on PATH.
+# Dedicated matching test executable trees, relative to the repository or absolute.
 native_dirs = ["tests/rostests"]
 # Total guest budget on this machine, including already running VMs.
 max_parallel = 4
@@ -25,6 +27,16 @@ screenshot_on_failure = false
 guest_timeout_s = 90
 baud = 115200
 case_timeout_s = 100
+slow_guest_timeout_s = 180
+slow_case_timeout_s = 210
+slow_cases = [
+    "cmd_winetest.exe:batch", "comctl32_winetest.exe:taskdialog",
+    "gdi32_apitest.exe:CreateDIBitmap", "gdi32_winetest.exe:dib",
+    "kernel32_winetest.exe:debugger", "oleaut32_winetest.exe:tmarshal",
+    "qmgr_winetest.exe:job", "urlmon_winetest.exe:protocol", "urlmon_winetest.exe:url",
+    "user32_winetest.exe:msg", "user32_winetest.exe:win",
+    "winhttp_winetest.exe:notification", "wininet_winetest.exe:http",
+]
 batch_timeout_s = 240
 boot_timeout_s = 110
 connect_timeout_s = 15
@@ -32,8 +44,14 @@ disk_timeout_s = 30
 monitor_timeout_s = 35
 shutdown_timeout_s = 8
 kill_timeout_s = 10
+trace_timeout_s = 12
+debug_key_s = 0.2
 debug_timeout_s = 2
 debug_poll_s = 0.05
 serial_poll_s = 0.5
 serial_byte_delay_s = 0.01
 monitor_poll_s = 0.01
+
+[amd64]
+cpu = "qemu64"
+qemu = "qemu-system-x86_64"

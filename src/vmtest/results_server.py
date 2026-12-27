@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from . import run_index, worker_view
-from .config import REPO_ROOT
+from .config import results_dir
 from .live import BatchProgress
 from .history import _local
 from .html_report import PRODUCT, WORDMARK, _page
@@ -254,7 +254,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--container", action="store_true", help="Use the reverse proxy and mounted queue")
-    parser.add_argument("--results", type=Path, default=REPO_ROOT / "results")
+    parser.add_argument("--results", type=Path, default=results_dir())
     parser.add_argument("--queue", type=Path)
     parser.add_argument("--key-file", type=Path)
     args = parser.parse_args()

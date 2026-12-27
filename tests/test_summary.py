@@ -15,7 +15,7 @@ def report(tmp_path, code, *options, expected=0):
     (tmp_path / "test_sample.py").write_text(code, encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(root / "src"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                PYTEST_ADDOPTS="")
-    for key in ("VMTEST_DISPOSABLE", "VMTEST_TARGETS", "VMTEST_TARGET", "VMTEST_ROSTESTS_CONFIG",
+    for key in ("VMTEST_RESULTS", "VMTEST_ARCH", "VMTEST_DISPOSABLE", "VMTEST_TARGETS", "VMTEST_TARGET", "VMTEST_ROSTESTS_CONFIG",
                 "VMTEST_ROSTESTS_ISO"):
         env.pop(key, None)
     run = subprocess.run([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
@@ -394,20 +394,6 @@ def test_host(): pass
     assert commit not in (folder / host["html"]).read_text(encoding="utf-8")
 
 
-def test_session_log_follows_merged_evidence_and_never_substitutes_a_peer(tmp_path):
-    from vmtest.html_report import session_log
-    merged = tmp_path / "run-merged"
-    merged.mkdir()
-    path = "../run-source/evidence-0123/com1-case.log"
-    for name in ("guest-01", "desktop/guest"):
-        log = tmp_path / "run-source" / name / "boot.log"
-        log.parent.mkdir(parents=True)
-        log.write_text("boot to shutdown")
-    assert session_log(merged, path, "guest-01") == "../run-source/guest-01/boot.log"
-    assert session_log(merged, path, "desktop-2") == "../run-source/desktop/guest/boot.log"
-    assert session_log(merged, path, "guest-02") is None
-
-
 def test_parallel_report_links_guest_identity_and_settings(tmp_path):
     folder, data = report(tmp_path, '''
 import pytest
@@ -425,7 +411,8 @@ def test_native(rostests_guest): pass
     row, = data["cases"]
     assert row["reactos_commit"] == "a" * 40 and row["worker"] == "guest-03"
     page = (folder / row["html"]).read_text(encoding="utf8")
-    assert 'href="guest-03/boot.log">Open full file' in page
+    assert 'href="evidence-0001/com1-case.log">Open full file' in page
+    assert "guest-03/boot.log" not in page
     assert 'selected case only' in page and 'ReactOS dev (Build' not in page
     assert row["serial"] == "evidence-0001/com1-case.log"
     assert 'href="workers.json"' in (folder / "summary.html").read_text(encoding="utf8")
@@ -649,6 +636,7 @@ def fake_vm(monkeypatch, tmp_path, request):
     disk, blank = tmp_path / "test.vdi", tmp_path / "blank"
     disk.touch()
     blank.touch()
+    (tmp_path / "test.iso").write_bytes(b"mock media")
     cfg = dict(name=name, disk=disk, disk_template=blank, iso=tmp_path / "test.iso",
                hypervisor="vbox", disposable=True)
     monkeypatch.setattr(conftest, "load_target", lambda target: (target, cfg))

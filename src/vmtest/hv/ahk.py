@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .rostests import boot_tests, check_debugger, Dispatch
 from ..rostests import boot_commit
+from ..live import write_case_debug
 
 
 class Desktop:
@@ -38,7 +39,7 @@ class Desktop:
                 if log.is_file():
                     with log.open("rb") as stream:
                         stream.seek(max(self.debug_offset, stream.seek(0, 2) - 1024))
-                        check_debugger(stream.read())
+                        check_debugger(stream.read(), self.proc)
                 raise TimeoutError("Timed out waiting for COM2 echo")
             # QEMU ISA COM2 can retain a byte after ReactOS misses the IRQ3 edge.
             # Re-arm the UART interrupts without sending the input byte twice.
@@ -177,8 +178,12 @@ def desktop(image, evidence, expected_sha256=None, *, installed=None, snapshot=F
                     guest.dispatch = Dispatch(guest.work, proc, conn, settings)
                     if baseline is None:
                         guest.dispatch.monitor("savevm " + settings["snapshot"])
+                        (guest.work / "snapshot-boot.log").write_bytes(guest.dispatch.boot_debug)
                     else:
                         guest.dispatch.first = False
+                        # Older prepared snapshots have no trustworthy boot boundary.
+                        saved = Path(baseline["directory"]) / "snapshot-boot.log"
+                        guest.dispatch.boot_debug = saved.read_bytes() if saved.is_file() else b""
                     media = json.loads((guest.work / "media.json").read_text(encoding="utf8"))
                     guest.commit = media.get("reactos_commit") or boot_commit(guest.work / "boot.log")
                     guest.digest = digest
@@ -186,7 +191,7 @@ def desktop(image, evidence, expected_sha256=None, *, installed=None, snapshot=F
 
 
 @contextmanager
-def restored(guest, evidence, digest):
+def restored(guest, evidence, digest, row=None):
     if digest != guest.digest:
         raise ValueError("UI snapshot media changed")
     root = evidence / "guest"
@@ -205,6 +210,6 @@ def restored(guest, evidence, digest):
     finally:
         guest.reader.close()
         if offset is not None:
-            with log.open("rb") as source, (evidence / "com1-case.log").open("xb") as dest:
+            with log.open("rb") as source:
                 source.seek(offset)
-                shutil.copyfileobj(source, dest)
+                write_case_debug(evidence, guest.dispatch.boot_debug, source.read(), row)

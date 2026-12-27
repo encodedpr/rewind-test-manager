@@ -34,7 +34,12 @@ def test_linux_single_build_dispatch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(stage.subprocess, "run", run)
     out = tmp_path / "cd"
+    cfg = tmp_path / "slow.toml"
+    cfg.write_text('[rostests]\nslow_cases=["kmtest.exe:Public"]\nslow_guest_timeout_s=180\nslow_case_timeout_s=210\n')
+    monkeypatch.setenv("VMTEST_ROSTESTS_CONFIG", str(cfg))
     iso = stage.pack(build, build, out, all_visible=True)
+    assert "180000UL" in (out / "cases.h").read_text()
+    assert json.loads((out / "build.json").read_text())["slow_cases"] == ["kmtest.exe:Public"]
     assert calls == ["i686-w64-mingw32-gcc", tool]
     assert (out / "live.lst").read_text().count("reactos/bin/kmtest.exe=") == 1
     metadata = json.loads((out / "build.json").read_text())
@@ -103,6 +108,8 @@ def test_desktop_cache_needs_isolation_and_correct_disk(tmp_path):
     (guest / "media.json").write_text(json.dumps({"disk_filesystem": "FAT16"}))
     assert not verified_snapshot(tmp_path, "cd")
     (guest / "media.json").write_text(json.dumps({"disk_filesystem": "FAT32"}))
+    assert not verified_snapshot(tmp_path, "cd")
+    (guest / "snapshot-boot.log").write_bytes(b"fresh desktop boot")
     assert verified_snapshot(tmp_path, "cd") == proof["sha256"]
     assert not verified_snapshot(tmp_path, "new")
     disk.write_bytes(b"bad")
@@ -151,3 +158,59 @@ def test_batch_passes_private_inputs_only_to_desktop_workers(monkeypatch, tmp_pa
     monkeypatch.setattr(run_all, "pytest_run", lambda work, name, nodes, **env: env)
     env, = run_all.desktop_runs(tmp_path, {"desktop": "test.iso"}, 1, inputs)
     assert env["VMTEST_WORKER"] == "desktop-1" and env[variable] == secret
+
+
+def test_download_only_pinned_missing_files(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import download_apps as downloads
+    url = "https://example.invalid/setup.exe"
+    digest = hashlib.sha256(b"installer").hexdigest()
+    manifest = tmp_path / "files.txt"
+    manifest.write_text(f"{digest} | App 1.exe | {url}\n- | App 2.exe | -\n")
+    folder = tmp_path / "apps"
+    calls = []
+    def fetch(url, timeout):
+        calls.append(url)
+        return io.BytesIO(b"installer")
+    monkeypatch.setattr(downloads.CLIENT, "open", fetch)
+    assert downloads.sync(manifest, folder) == {"App 1.exe": "downloaded", "App 2.exe": "manual"}
+    assert downloads.sync(manifest, folder)["App 1.exe"] == "verified"
+    assert calls == [url]
+    manifest.write_text(f"{'0'*64} | Other.exe | {url}\n")
+    assert downloads.sync(manifest, folder)["Other.exe"] == "hash mismatch"
+    assert list(folder.iterdir()) == [folder / "App 1.exe"]
+    for name in ("../bad", "a:stream", "bad\\path", "NUL.exe"):
+        manifest.write_text(f"{digest} | {name} | {url}\n")
+        with pytest.raises(ValueError):
+            downloads.sync(manifest, folder)
+
+
+def test_target_profiles_are_separate():
+    from run_all import target_profile
+    config = {"stock": "x86", "qemu": "i386.exe", "target": {
+        "ros-amd64": {"stock": "x64", "tests": "x64", "qemu": "x64.exe"},
+        "w2k3": {"installed": "windows.toml", "desktop_iso": "apps.iso"}}}
+    assert target_profile(config, "ros-amd64")["arch"] == "amd64"
+    assert target_profile(config, "w2k3")["installed"] == "windows.toml"
+    assert target_profile(config, "reactos")["stock"] == "x86"
+    with pytest.raises(ValueError):
+        target_profile({}, "w2k3")
+
+
+@pytest.mark.parametrize("target", ["reactos", "ros-amd64", "w2k3"])
+@pytest.mark.parametrize("path", ["", "absent.iso", "empty.iso", "disk.raw"])
+def test_no_target_triggered_without_an_iso(tmp_path, monkeypatch, target, path, capsys):
+    import run_all
+    (tmp_path / "empty.iso").touch()
+    (tmp_path / "disk.raw").write_bytes(b"not a CD")
+    config = tmp_path / "lab.toml"
+    key = "desktop_iso" if target == "w2k3" else "iso"
+    config.write_text(f"[target.{target}]\n{key}='{path}'\ninstalled='profile.toml'\n")
+    monkeypatch.setattr(run_all, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run_all.py", str(config), "--target", target])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_all, "stage", lambda *a: pytest.fail("should not stage"))
+    assert run_all.main() == 0
+    assert "Skipping" in capsys.readouterr().out
+    assert not (tmp_path / "results").exists()

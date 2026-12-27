@@ -104,3 +104,21 @@ def test_live_metadata_rejects_linked_file(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         worker_event(root, "case_start", row=dict(id=1, nodeid="module::test"))
     assert outside.read_text() == "unchanged"
+
+
+def test_reader_holding_state_does_not_drop_last_update(tmp_path, monkeypatch):
+    from pathlib import Path
+    from vmtest.live import LiveProgress
+    child = tmp_path / "run-1"
+    child.mkdir()
+    progress = LiveProgress(child, 1, tmp_path)
+    replace = Path.replace
+    locked = [True]
+    def contention(src, dst):
+        if locked and dst.suffix == ".state":
+            locked.pop()
+            raise PermissionError("reader active")
+        return replace(src, dst)
+    monkeypatch.setattr(Path, "replace", contention)
+    progress._publish(done=True)
+    assert json.loads((tmp_path / "run-1.state").read_bytes())["done"]

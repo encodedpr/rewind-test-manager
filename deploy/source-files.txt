@@ -24,9 +24,11 @@ guest/runner.c
 guest/title.c
 guest/ui.c
 guest/windows.c
+packages.txt
 pyproject.toml
 rostests.toml
 scripts/_diagnostics.py
+scripts/download_apps.py
 scripts/drive.py
 scripts/explore_install.py
 scripts/explore_win.py

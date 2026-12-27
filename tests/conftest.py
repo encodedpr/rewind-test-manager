@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from vmtest.config import load_target, native_settings
+from vmtest.config import iso_available, load_target, native_settings, results_dir
 from vmtest.drivers.setup import SetupReader
 from vmtest.hv.vbox import disposable_guest
 from vmtest.report import RunSummary
@@ -62,8 +62,8 @@ def target():
 
 @pytest.fixture(scope="session")
 def run_dir(target):
-    root = REPO_ROOT / "results"
-    root.mkdir(exist_ok=True)
+    root = results_dir(REPO_ROOT)
+    root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S-", time.gmtime())
     return Path(tempfile.mkdtemp(prefix=stamp, suffix=f"-{target[0]}", dir=root))
 
@@ -75,6 +75,8 @@ def installer(request, case_evidence):
     if os.getenv("VMTEST_DISPOSABLE") != name:
         pytest.skip(f"requires explicit VMTEST_DISPOSABLE={name}")
     _, cfg = load_target(target=name)
+    if not iso_available(cfg.get("iso")):
+        pytest.skip("Installer target has no readable ISO")
     try:
         reader = SetupReader()
     except (ImportError, OSError, RuntimeError) as exc:

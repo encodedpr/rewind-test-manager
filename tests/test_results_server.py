@@ -143,7 +143,7 @@ def test_pinned_batch_with_legacy_worker_and_group_results(viewer, tmp_path, mon
         page = viewer("/run-global-now/progress.html")[1].decode()
         assert path.read_bytes() == original
         assert 'position:sticky' in page and 'id="active"' in page
-        assert page.index('>input</a>') < page.index('>rostests <small>Wine tests</small>') < page.index('>kernel32_winetest</button>')
+        assert page.index('>input</a>') < page.index('>winetests <small>Wine tests</small>') < page.index('>kernel32_winetest</button>')
         assert f'href="/workers/{job}/guest-02/3"' in page
         assert page.count("3/4 (75%)") >= 2 and "2 / 3 finished" in page
         assert "sessionStorage" in page and 'aria-expanded="false"' in page

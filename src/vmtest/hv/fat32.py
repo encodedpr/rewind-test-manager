@@ -53,7 +53,7 @@ def validate_volume(mbr, boot):
         raise ValueError("Invalid FAT32 geometry on the guest disk")
 
 
-def verify_fat32(directory, image_tool, timeout):
+def verify_disk(directory, image_tool, timeout, target):
     # Read the actual overlay, including its backing disk, before QEMU starts.
     with TemporaryDirectory(dir=directory) as temp:
         def sector(lba):
@@ -64,6 +64,14 @@ def verify_fat32(directory, image_tool, timeout):
             return path.read_bytes()
 
         mbr = sector(0)
+        if target == "ws2003" and len(mbr) == 512 and mbr[450] == 7:
+            lba, = struct.unpack_from("<I", mbr, 454)
+            boot = sector(lba)
+            if (not lba or mbr[510:] != b"\x55\xaa" or boot[510:] != mbr[510:]
+                    or boot[3:11] != b"NTFS    "):
+                raise ValueError("Expected an NTFS system partition")
+            return "NTFS"
         if len(mbr) != 512 or mbr[450] not in (0x0b, 0x0c):
             raise ValueError("Expected a FAT32 first partition")
         validate_volume(mbr, sector(struct.unpack_from("<I", mbr, 454)[0]))
+        return "FAT32"

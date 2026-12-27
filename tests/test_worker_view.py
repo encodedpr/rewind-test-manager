@@ -46,6 +46,8 @@ def test_worker_progress_and_partial_console(tmp_path):
             run = tmp_path / "run-example"
             guest = run / "guest-01"
             guest.mkdir(parents=True)
+            (run / "workers.json").write_text(json.dumps(dict(arch="amd64", max_parallel=4, workers=3,
+                cpu="qemu64", memory_mb=1536, cpus=2, accel="tcg", scratch_mib=512, secret="never share")))
             event = dict(job_id=job, worker=1, run_id=run.name, event="case_start",
                          id=33, utc="2026-01-01T00:00:01Z", offset=8,
                          nodeid="tests/test_rostests.py::Test_example::test_version", command="example.exe version")
@@ -54,8 +56,14 @@ def test_worker_progress_and_partial_console(tmp_path):
             (guest / "boot.log").write_bytes(b"previoushello")
             path = url + "/guest-01/33"
             data = json.loads(get(path))
+            assert data["job"]["vm"]["max_parallel"] == 4
+            assert data["job"]["vm"]["workers"] == 3
+            assert data["job"]["vm"]["arch"] == "amd64"
+            assert "never share" not in str(data)
+            assert json.loads(get("/api/jobs"))[0]["vm"]["memory_mb"] == 1536
+            assert b"Max workers" in get("/workers")
             assert data["console"]["serial"] == "hello"
-            assert get(data["session_log"]) == b"previoushello"
+            assert not data.get("session_log")
             assert data["outcome"] == "Running" and not data["report"]
             event['case_id'] = 66
             log.write_text(json.dumps(event) + "\n")
@@ -77,7 +85,9 @@ def test_worker_progress_and_partial_console(tmp_path):
             assert data["console"] == {"serial": "hello", "stdout": "<script>test</script>", "stderr": ""}
             assert data["outcome"] == "passed" and data["report"] == "/run-example/case-0033.html"
             (native.parent / "com1-case.log").write_bytes(b"saved exact test")
-            assert json.loads(get(path))["console"]["serial"] == "saved exact test"
+            saved = json.loads(get(path))
+            assert saved["console"]["serial"] == "saved exact test"
+            assert get(saved["session_log"]) == b"saved exact test"
             assert not json.loads(get("/api/jobs"))[0]["live"]
             (native / "stderr.log").hardlink_to(log)
             assert json.loads(get(url))["workers"] == []
@@ -85,6 +95,23 @@ def test_worker_progress_and_partial_console(tmp_path):
             get(url + "/guest-01/../../password", 404)
         finally:
             server.shutdown()
+
+def test_live_serial_stops_at_next_case_even_if_worker_lost_end_event(tmp_path):
+    from vmtest.worker_view import _workers
+    guest = tmp_path / "run-live/guest-01"
+    guest.mkdir(parents=True)
+    for boot in (b"", b"boot\n"):
+        old = boot + b"VMTEST-BEGIN 2\nprevious\nVMTEST-END 2\n"
+        current = old + b"VMTEST-BEGIN 4\nselected\n"
+        (guest / "boot.log").write_bytes(current + b"VMTEST-BEGIN 6\nlater\n")
+        base = dict(job_id="j", run_id="run-live", worker=1, utc="now")
+        events = [dict(base, event="worker_start")]
+        for i, pos in enumerate([len(boot), len(old), len(current)], 1):
+            events.append(dict(base, event="case_start", id=i, case_id=i*2, offset=pos, command="demo"))
+        (guest / "live.jsonl").write_text("".join(json.dumps(e)+"\n" for e in events))
+        result, = _workers(tmp_path, "j", "guest-01", "2")
+        assert result["console"]["serial"].encode() == boot + b"selected\n"
+
 
 def test_manual_batch_visible_without_signed_push(tmp_path):
     from vmtest.worker_view import jobs

@@ -42,7 +42,7 @@ def ahk_guest(case_evidence, request):
     report.live.start(row, row["worker"], f"{profile} · {guest_description(native_settings())}", preparing=True)
     if "baseline" in settings or settings.get("reuse_snapshot"):
         baseline = request.getfixturevalue("desktop_baseline")
-        manager = restored(baseline, case_evidence, expected)
+        manager = restored(baseline, case_evidence, expected, row)
     else:
         manager = desktop(image, case_evidence, expected, installed=installed)
     with manager as guest:

@@ -53,8 +53,15 @@ def preflight(key, label):
         raise ValueError("install_timeout_s must be a positive integer")
     path = Path(image)
     manifest = media_manifest(path)
+    for name in _packages(suite, label, settings):
+        if "Apps/" + name not in manifest.get("assets", {}):
+            pytest.skip(f"Missing guest package Apps/{name}")
+    return suite, settings, manifest["sha256"][path.name]
+
+
+def _packages(suite, label, settings):
     if "exe" not in suite:
-        return suite, settings, manifest["sha256"][path.name]
+        return []
     if label == "2.space_lite":
         suite["exe"] = r"{apps}\HelloWorldSpaceLite.exe"
     if "package" in suite:
@@ -68,9 +75,88 @@ def preflight(key, label):
     for name in packages:
         if not name or ntpath.basename(name) != name or '"' in name:
             raise ValueError("Expected a guest package filename")
-        if "Apps/" + name not in manifest.get("assets", {}):
-            pytest.skip(f"Missing guest package Apps/{name}")
-    return suite, settings, manifest["sha256"][path.name]
+    return packages
+
+
+# Media filenames and configuration keys for the offline inventory. Values stay private.
+INPUTS = {
+    apps_a.extract_7z: (["7Zip_TestFile.7z"], []),
+    apps_a.extract_filzip: (["Filzip_TestFile.zip"], []),
+    apps_a.abyss_download: ([], ["http_client"]),
+    apps_a.flash_local: (["Shockwave_Flash_Object.swf"], ["flash_player"]),
+    apps_a.flash_http: ([], ["flash_player", "flash_url"]),
+    apps_a.reader_search: (["Book.pdf"], []),
+    apps_a.reader_fullscreen: (["Book.pdf"], []),
+    apps_a.checksum: (["chimpanzee.wav"], []),
+    apps_a.address_bar: ([], ["address_url", "firefox_profile", "start_address"]),
+    apps_a.firefox_download: ([], ["download_url", "firefox_profile"]),
+    apps_a.search_bar: ([], ["firefox_profile"]),
+    apps_a.fullscreen: ([], ["firefox_profile"]),
+    apps_a.prefbar: ([], ["firefox_profile", "static_html_url", "static_image_url"]),
+    apps_a.goto_page: (["Book.pdf"], []),
+    apps_a.compile_basic: (["Hanoi2.bas"], []),
+    apps_a.irfanview_open: (["BookPage29Img.jpg"], []),
+    apps_a.java_gui: (["HelloWorldGui.class"], []),
+    apps_a.kmeleon_open: (["index.html"], []),
+    apps_a.play_video: (["Foundry accident.mp4"], []),
+    apps_a.copy_word_text: (["Microsoft Word 2003 Doc.doc"], []),
+    apps_a.vb6_gui: ([], ["vb6_test_app"]),
+    apps_a.miranda: ([], ["irc_profile"]),
+    apps_a.mirc_635: ([], ["irc_port"]),
+    apps_a.mirc_725: ([], ["irc_port"]),
+    apps_a.mono_gui: (["HelloWorldNET.exe"], []),
+    apps_b.run_net_app: (["HelloWorldNET.exe"], []),
+    apps_b.save_as_desktop: (["Notepadpp_config.xml"], []),
+    apps_b.open_document: (["Notepadpp_config.xml"], []),
+    apps_b.find_dialog: (["Notepadpp_config.xml"], []),
+    apps_b.send_input: (["Notepadpp_config.xml"], []),
+    apps_b.new_document: (["Notepadpp_config.xml"], []),
+    apps_b.off_by_one: ([], ["address_title", "address_url"]),
+    apps_b.opera_address: (["autosave.win", "opera6.ini", "optrust.dat"], ["address_title", "address_url"]),
+    apps_b.opera_download: (["autosave.win", "opera6.ini", "optrust.dat"], ["download_url"]),
+    apps_b.close_download: (["autosave.win", "opera6.ini", "optrust.dat"], ["slow_download_url"]),
+    apps_b.opera_flash: (["autosave.win", "opera6.ini", "optrust.dat"], ["flash_plugin", "flash_url"]),
+    apps_b.speed_dial: (["autosave.win", "opera6.ini", "optrust.dat"], ["speed_dial_title"]),
+    apps_b.launch_widget: (["autosave.win", "opera6.ini", "optrust.dat"], ["widget_url"]),
+    apps_b.search_bar: (["autosave.win", "opera6.ini", "optrust.dat"], ["search_title"]),
+    apps_b.connect_irc: (["autosave.win", "opera6.ini", "optrust.dat"], ["irc_host"]),
+    apps_b.telnet: ([], ["telnet_host"]),
+    apps_b.seamonkey_download: ([], ["download_url"]),
+    apps_b.smplayer: (["Foundry accident.mp4"], []),
+    apps_b.find_text: (["Book.pdf"], []),
+    apps_b.demo_partner: ([], ["demo_partner_id", "teamviewer_fixture"]),
+    apps_b.send_mail: ([], ["smtp_host"]),
+    apps_b.ftp_connect: ([], ["ftp_host"]),
+    apps_b.view_vnc: ([], ["vnc_host", "vnc_title"]),
+    apps_b.go_to_page: (["Book.pdf"], []),
+    apps_b.vlc_086i: (["Foundry accident.mp4"], []),
+    apps_b.vlc_video: (["Foundry accident.mp4"], []),
+    apps_b.take_snapshot: (["Foundry accident.mp4"], []),
+    apps_b.codec_information: (["Foundry accident.mp4"], []),
+    apps_b.extract_protected: (["PasswProtected.rar"], []),
+    apps_b.add_archive: ([], ["archive_size"]),
+}
+
+
+def requirements(apps, media, config, live=None):
+    cases = []
+    missing = set()
+    generated = {"HelloWorldSpace.exe", "HelloWorldSpaceLite.exe"}
+    for key, spec in CATALOG["suites"].items():
+        profile = config if "exe" in spec or live is None else live
+        settings = {**profile.get("desktop", {}), **profile.get("suite", {}).get(key, {})}
+        for label in spec["cases"]:
+            fn = SCENARIOS.get((key, label))
+            packages = [p for p in _packages(spec.copy(), label, settings) if p not in generated]
+            files, keys = INPUTS.get(fn, ([], []))
+            variable = apps_b.PRIVATE_INPUTS.get(fn)
+            absent = [p for p in packages if not (apps / p).is_file() or not (apps / p).stat().st_size]
+            missing.update(absent)
+            cases.append(dict(suite=key, test=label, packages=packages, missing_packages=absent,
+                              missing_media=[p for p in files if not (media / p).is_file()],
+                              missing_settings=[k for k in keys if not settings.get(k)],
+                              missing_env=[variable] if variable and not os.getenv(variable) else []))
+    return dict(missing_packages=sorted(missing), cases=cases)
 
 
 def install(app, suite, package):

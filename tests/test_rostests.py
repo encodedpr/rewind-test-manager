@@ -1,5 +1,7 @@
-"""One pytest suite per executable on the i386 ReactOS test CD."""
+"""One pytest suite per executable on the ReactOS test CD."""
 import json
+import os
+import re
 import time
 
 import pytest
@@ -9,7 +11,7 @@ from vmtest.config import native_settings
 from vmtest.hv.pool import parallel_cases
 from vmtest.hv.rostests import Dispatch, boot_tests, case_debug, dispatch_guest
 from vmtest.hv.slots import running_vms
-from vmtest.live import guest_description, worker_event
+from vmtest.live import guest_description, worker_event, write_case_debug
 from vmtest.rostests import catalog, plan
 
 
@@ -33,8 +35,9 @@ def rostests_guest(request):
 
     busy = running_vms(cfg["vboxmanage"], timeout=cfg["slot_wait_s"])
     limit = min(len(items), max(1, cfg["max_parallel"] - busy))
-    settings = {k: v for k, v in cfg.items() if k not in ("iso", "qemu", "qemu_img", "vboxmanage", "native_dirs")}
-    settings.update(workers=limit, external_vms=busy, iso_sha256=expected)
+    settings = {k: v for k, v in cfg.items() if k not in ("iso", "compiler", "qemu", "qemu_img", "vboxmanage", "native_dirs")}
+    settings["max_parallel"] = int(os.getenv("VMTEST_MAX_WORKERS", cfg["max_parallel"]))
+    settings.update(job_id=os.getenv("VMTEST_JOB_ID"), workers=limit, external_vms=busy, iso_sha256=expected)
     (report.directory / "workers.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"Starting {limit} ReactOS test workers ({busy} other guests, limit {cfg['max_parallel']})", flush=True)
 
@@ -56,7 +59,7 @@ def rostests_guest(request):
         started = time.monotonic()
         try:
             run_case((stream, digest, stream.root, numbers), report.receiver_for(item),
-                     report.evidence_dir(item), exe, name)
+                     report.evidence_dir(item), exe, name, row)
             outcome = "passed"
         except pytest.skip.Exception:
             outcome = "skipped"
@@ -76,14 +79,18 @@ def rostests_guest(request):
         yield tasks
 
 
-def run_case(guest, native_case, evidence, exe, name):
+def run_case(guest, native_case, evidence, exe, name, row=None):
     stream, digest, root, numbers = guest
     number = numbers[f"{exe}:{name}"]
     flag = "--list-all" if exe == "kmtest.exe" else "--list"
     controlled = isinstance(stream, Dispatch)
     if controlled:
         stream.console_label = f"{root.name} {exe}:{name}"
-        stream.start(number)
+        try:
+            stream.start(number, f"{exe}:{name}")
+        except Exception:
+            write_case_debug(evidence, stream.boot_debug, b"", row)
+            raise
     offset = stream.offset if controlled else 0
     print(exe, flag, flush=True)
     listing = evidence / "list"
@@ -92,7 +99,8 @@ def run_case(guest, native_case, evidence, exe, name):
         status = capture_case(stream, number - 1, listing)
         names = (listing / "stdout.log").read_bytes().splitlines()
         print(exe, name, flush=True)
-        native_case(stream, case_id=number, target="reactos", name=name,
+        target = "reactos-amd64" if stream.cfg.get("arch") == "amd64" else "reactos"
+        native_case(stream, case_id=number, target=target, name=name,
                     build="ISO SHA-256 " + digest, command=f"{exe} {name}")
     except pytest.skip.Exception as exc:
         # A zero-check result still needs the expected listing and COM1 markers.
@@ -105,14 +113,20 @@ def run_case(guest, native_case, evidence, exe, name):
                 data = log.read()
             debug = case_debug(data, number)
             if debug is not None:
-                (evidence / "com1-case.log").write_bytes(debug)
                 break
             if time.monotonic() >= deadline:
                 break
             time.sleep(stream.cfg["debug_poll_s"])
-        if debug is None and controlled:
-            partial = case_debug(data, number, partial=True)
-            (evidence / "com1-case.log").write_bytes(data if partial is None else partial)
+        if controlled:
+            boot = stream.boot_debug
+        else:
+            # A fixed CD can already have run later commands when COM2 is read.
+            first = re.search(rb"VMTEST-BEGIN \d+\r?\n", data)
+            boot = data[:first.start()] if first else data
+        body = debug if debug is not None else case_debug(data, number, partial=True)
+        if body is None and controlled and b"VMTEST-BEGIN" not in data:
+            body = data  # Dispatch offsets also isolate failures before the first marker.
+        write_case_debug(evidence, boot, body or b"", row)
     assert status == 0 and name.encode() in [line.strip() for line in names], f"{name} missing from {flag}"
     assert debug is not None, "Missing COM1 test boundary"
     if skipped is not None:
@@ -126,7 +140,8 @@ def case_method(exe, entry):
         if isinstance(rostests_guest, dict):
             rostests_guest[request.node].result()
             return
-        run_case(rostests_guest, native_case, case_evidence, exe, name)
+        report = request.config.pluginmanager.get_plugin("vmtest-results")
+        run_case(rostests_guest, native_case, case_evidence, exe, name, report.cases[request.node])
 
     test.rostest = f"{exe}:{name}"
     if entry.startswith("-"):

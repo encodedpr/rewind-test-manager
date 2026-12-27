@@ -39,15 +39,28 @@ def worker_event(root, event, *, row=None, case_id=None, command=None, outcome=N
 
 
 def case_debug(data, case_id, *, partial=False):
-    begin = re.search(rb"(?m)^VMTEST-BEGIN %d\r?\n" % case_id, data)
-    if begin:
-        rest = data[begin.end():]
-        end = re.search(rb"(?m)^VMTEST-END %d\r?\n" % case_id, rest)
-        if end:
-            return rest[:end.start()]
-        if partial:
-            return rest
-    return None
+    begin = re.search(rb"(?m)^VMTEST-BEGIN %d\r*\n" % case_id, data)
+    if not begin:
+        return None
+    rest = data[begin.end():]
+    # The debugger prompt can run directly into the next dispatch marker.
+    boundary = re.search(rb"VMTEST-(BEGIN|END) (\d+)\r*\n", rest)
+    if boundary and boundary[1] == b"END" and boundary[2] == str(case_id).encode():
+        return rest[:boundary.start()]
+    if partial:
+        return rest[:boundary.start()] if boundary else rest
+
+
+def write_case_debug(evidence, boot, debug, row=None):
+    """Save one boot prefix plus this case only. Offsets are bytes, including CRLF."""
+    path = evidence / "com1-case.log"
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("xb") as output:
+        output.write(boot)
+        output.write(debug)
+    tmp.replace(path)
+    if row is not None:
+        row.setdefault("during_test", {})["serial"] = [len(boot), len(boot) + len(debug)]
 
 
 def guest_description(cfg):
@@ -105,19 +118,27 @@ _SCRIPT = """
 const key='suites:'+location.pathname;
 let open=new Set();
 try{open=new Set(JSON.parse(sessionStorage.getItem(key)||'[]'))}catch{}
-function expand(){
-  for(const b of document.querySelectorAll('[aria-expanded]')){
-    if(b.closest('tbody').querySelector(':target'))open.add(b.value);
-    b.setAttribute('aria-expanded',open.has(b.value));
+function expand(follow=true){
+  let module;
+  for(const b of document.querySelectorAll('.matrix [aria-expanded]')){
+    const body=b.closest('tbody');
+    if(b.closest('.module'))module=b;
+    else if(follow&&body.querySelector(':target')){
+      open.add(b.value);
+      open.delete(module.value);
+      module.setAttribute('aria-expanded','true');
+    }
+    if(b!==module)body.hidden=open.has(module.value);
+    b.setAttribute('aria-expanded',String(b===module?!open.has(b.value):open.has(b.value)));
   }
 }
 expand();
-addEventListener('hashchange',expand);
+addEventListener('hashchange',()=>expand());
 document.addEventListener('click',e=>{
   const b=e.target.closest('button[aria-expanded]');
   if(!b)return;
   if(open.has(b.value))open.delete(b.value);else open.add(b.value);
-  b.setAttribute('aria-expanded',open.has(b.value));
+  expand(false);
   try{sessionStorage.setItem(key,JSON.stringify([...open]))}catch{}
 });
 """
@@ -168,6 +189,16 @@ def _totals(rows):
     return (f'<td>{sum(counts.values())}</td><td class="pass">{counts["passed"]}</td>'
             f'<td class="fail">{counts["failed"]}</td><td class="skip">{counts["skipped"]}</td>'
             f'<td>{escape(rate) if rate else "—"}</td><td>{seconds:,.1f} s</td>')
+
+
+def _publish_file(tmp, path):
+    # Windows can deny replacement while the viewer has the previous file open.
+    for delay in (0.01, 0.03, 0.1):
+        try:
+            return tmp.replace(path)
+        except PermissionError:
+            time.sleep(delay)
+    return tmp.replace(path)
 
 
 class LiveProgress:
@@ -254,7 +285,9 @@ class LiveProgress:
         for (module, kind), suites in sorted(groups.items()):
             rows = [entry for items in suites.values() for entry in items]
             section = "" if module == kind else f" <small>{escape(kind)}</small>"
-            table.append(f'<tbody><tr class="module"><td>{escape(module)}{section}</td>{_totals(rows)}</tr></tbody>')
+            group = escape(json.dumps([module, kind]))
+            table.append(f'<tbody><tr class="module"><td><button value="{group}" aria-expanded="true">'
+                         f'{escape(module)}{section}</button></td>{_totals(rows)}</tr></tbody>')
             for suite, items in sorted(suites.items()):
                 value = escape(json.dumps([module, kind, suite]))
                 table.append(f'<tbody><tr><td><button value="{value}" aria-expanded="false">'
@@ -279,7 +312,7 @@ class LiveProgress:
                 tmp = state.with_suffix(".tmp")
                 tmp.write_text(json.dumps(dict(total=self.total, entries=self.entries, done=done,
                                                job=os.getenv("VMTEST_JOB_ID"))), encoding="utf8")
-                tmp.replace(state)
+                _publish_file(tmp, state)
             except OSError as exc:
                 warnings.warn(f"Could not publish batch status: {exc}", stacklevel=2)
             if not self.entries:
@@ -288,7 +321,7 @@ class LiveProgress:
         tmp = self.root / "progress.tmp"
         try:
             tmp.write_text(page, encoding="utf8")
-            tmp.replace(self.root / "progress.html")
+            _publish_file(tmp, self.root / "progress.html")
         except OSError as exc:
             warnings.warn(f"Could not update test status: {exc}", stacklevel=2)
 

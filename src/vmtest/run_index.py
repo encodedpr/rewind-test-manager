@@ -30,6 +30,8 @@ def _record(folder, data):
     rows, seen, media = [], set(), {}
     for row in data["cases"]:
         target, node, suite = row["target"], row["nodeid"], row["suite"]
+        if target == "router (unresolved)":
+            target = "unselected"
         # Older reports stored only the pytest node ID and a suite name.
         module, _, name = node.partition("::")
         module = row.get("module", module)
@@ -329,7 +331,7 @@ function scope(p){
     if(v)rows=rows.filter(c=>key(c)===v);
     return v;
   }
-  pick('target',c=>c.target,c=>c.target,'All operating systems');
+  pick('target',c=>c.target,c=>c.target==='unselected'?'No target selected':c.target,'All operating systems');
   pick('runner',c=>c.config,c=>c.config,'All VM settings');
   const source=p.get('module');
   if(source&&source.startsWith('tests/')){
@@ -410,7 +412,7 @@ function renderDiff(a,b,match){
     cell(tr,status,'status '+(status==='Regression'?'fail':status==='Recovery'?'pass':''));
     const info=cell(tr,c.name,'name');
     info.append(element('small',moduleName(c.module)+' / '+c.suite));
-    cell(tr,c.target);
+    cell(tr,c.target==="unselected"?"No target selected":c.target);
     for(const [run,row] of [[a,old],[b,now]]){
       const td=cell(tr,row?link((run.folder||run.id)+'/'+row.page,row.outcome.replace('_',' ')):'Absent');
       if(row){
@@ -547,6 +549,6 @@ draw();
 
 
 if __name__ == "__main__":
-    from .config import REPO_ROOT
+    from .config import results_dir
 
-    print(write_index(REPO_ROOT / "results"))
+    print(write_index(results_dir()))

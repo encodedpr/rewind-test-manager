@@ -73,3 +73,34 @@ assert.equal(a.checks.textContent,'\u2014');
 assert.deepEqual([a.textContent,one.hidden,two.hidden],['—',true,false]);
 """
     subprocess.run([node, "-e", script], check=True, timeout=10)
+
+
+def test_native_modules_and_expandable_groups(tmp_path):
+    from vmtest.html_report import report_group
+    for suite, expected in [("kmtest", "kmtests"), ("crt_apitest", "apitests"),
+                            ("crt_winetest", "winetests"), ("rtl_unittest", "rostests")]:
+        assert report_group(dict(module="tests/test_rostests.py", suite=suite, test="test_a")) == (expected, suite)
+    page = pages(tmp_path)["summary.html"]
+    assert page.count('class="toggle"') == 7
+    assert "aria-expanded" in page and "Collapse all" in page and "Expand all" in page
+
+
+def test_router_skips_have_no_invented_target(monkeypatch):
+    from types import SimpleNamespace
+    from vmtest.report import _target
+    item = SimpleNamespace(fixturenames=("target", "run_dir", "observed"))
+    monkeypatch.delenv("VMTEST_TARGET", raising=False)
+    assert _target(item) == "unselected"
+    monkeypatch.setenv("VMTEST_TARGET", "stock")
+    assert _target(item) == "stock"
+
+
+def test_custom_results_directory_and_native_totals(tmp_path, monkeypatch):
+    monkeypatch.setenv("VMTEST_RESULTS", str(tmp_path / "custom" / "runs"))
+    run = RunSummary(tmp_path)
+    assert run.directory.parent == tmp_path / "custom" / "runs"
+    cases = [dict(id=i, target="reactos-amd64", outcome="passed", module="tests/test_rostests.py",
+                  suite=s, test="test_main") for i, s in enumerate(["foo_apitest", "kmtest", "foo_winetest", "foo"])]
+    result = run.summarize(cases, [], run.started, 1, 0)
+    assert set(result["modules"]) == {"apitests", "kmtests", "winetests", "rostests"}
+    assert all(m["totals"]["passed"] == 1 for m in result["modules"].values())

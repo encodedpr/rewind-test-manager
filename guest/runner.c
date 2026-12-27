@@ -108,7 +108,12 @@ static void run(DWORD id, const char *exe, char *command)
     wait[1] = CreateThread(NULL, 0, drain, &out, 0, NULL);
     if (!wait[1] || !(wait[2] = CreateThread(NULL, 0, drain, &err, 0, NULL)))
         fail("drain thread", GetLastError());
-    status = WaitForMultipleObjects(3, wait, TRUE, VMTEST_TIMEOUT_MS);
+    status = WaitForMultipleObjects(3, wait, TRUE,
+                                    (id & 1) ? VMTEST_TIMEOUT_MS : cases[id / 2 - 1].timeout);
+    if (status == WAIT_TIMEOUT)
+        debug("VMTEST-WAIT %lu process=%lu stdout=%lu stderr=%lu (0=done, 258=pending)\n",
+              id, WaitForSingleObject(wait[0], 0), WaitForSingleObject(wait[1], 0),
+              WaitForSingleObject(wait[2], 0));
     if (status != WAIT_OBJECT_0)
         fail("process or pipe wait", status == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
     if (!GetExitCodeProcess(child, &code))
