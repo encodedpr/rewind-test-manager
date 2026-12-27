@@ -1,0 +1,34 @@
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${VMTEST_DOMAIN};
+    location ^~ /.well-known/acme-challenge/ {
+        root ${VMTEST_ACME_ROOT};
+        try_files $uri =404;
+    }
+    location / { return 301 https://${VMTEST_DOMAIN}$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name ${VMTEST_DOMAIN};
+    ssl_certificate ${VMTEST_TLS_CERT};
+    ssl_certificate_key ${VMTEST_TLS_KEY};
+    access_log off;
+    add_header Strict-Transport-Security "max-age=15552000" always;
+    proxy_set_header Host 127.0.0.1:${VMTEST_PORT};
+    proxy_set_header Authorization "";
+    proxy_pass_request_headers on;
+    location = /hooks/github {
+        limit_except POST { deny all; }
+        client_max_body_size 25m;
+        proxy_pass http://127.0.0.1:${VMTEST_PORT};
+    }
+    location / {
+        auth_basic "ReactOS tests";
+        auth_basic_user_file ${VMTEST_HTPASSWD};
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:${VMTEST_PORT};
+    }
+}

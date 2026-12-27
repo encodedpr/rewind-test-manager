@@ -1,0 +1,251 @@
+"""Assemble a private i386 test CD without changing the stock ReactOS build."""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from vmtest.config import native_settings
+from vmtest.rostests import SMOKE, build_identity, catalog, media, select_cases, visible_cases
+
+LAUNCHER = Path(__file__).resolve().parents[1] / "guest" / "runner.c"
+
+
+def sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def input_key(entries, files, recipe):
+    # Keep guest destinations: some test data shares a basename with an OS DLL.
+    inputs = list(files.items())
+    for line in entries:
+        if not line.strip():
+            continue
+        dest, _, source = line.rpartition("=")
+        inputs.append((dest, Path(source)))
+    hashes = {}
+    for _, path in inputs:
+        if path not in hashes:
+            if path.is_dir():
+                if any(path.iterdir()):
+                    raise ValueError(f"Expected empty CD directory: {path}")
+                hashes[path] = "empty directory"
+            else:
+                hashes[path] = sha256(path)
+    data = [recipe, [(dest, hashes[path]) for dest, path in inputs]]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def cached_image(record):
+    try:
+        saved = json.loads(record.read_text(encoding="utf8"))
+        image = Path(saved["image"])
+        manifest = image.with_name("build.json")
+        if sha256(manifest) == saved["manifest"] and image.stat().st_size:
+            expected = json.loads(manifest.read_text(encoding="utf8"))["sha256"][image.name]
+            if sha256(image) == expected:
+                return image
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def remember(record, image):
+    data = {"image": str(image.resolve()), "manifest": sha256(image.with_name("build.json"))}
+    with tempfile.NamedTemporaryFile("w", dir=record.parent, delete=False) as handle:
+        json.dump(data, handle)
+    os.replace(handle.name, record)
+
+
+def desktop_assets(apps, media_dir):
+    assets = {}
+    for name, root in (("Apps", apps), ("Media", media_dir)):
+        if root is None:
+            continue
+        for path in sorted(root.iterdir()):
+            if path.name.startswith(".") or not path.is_file():
+                continue
+            if path.is_symlink() or path.resolve().parent != root.resolve() or "=" in path.name:
+                raise ValueError(f"Unsafe CD asset: {path.name}")
+            assets[f"{name}/{path.name}"] = path.resolve()
+    return assets
+
+
+def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=None, media_dir=None,
+         reuse=False):
+    settings = native_settings()
+    os_id, commit = build_identity(stock)
+    tests_id, test_commit = build_identity(tests)
+    if commit != test_commit:
+        raise ValueError("ReactOS and test revisions differ")
+    if not ahk and "ENABLE_ROSTESTS:BOOL=ON" not in (tests / "CMakeCache.txt").read_text():
+        raise ValueError("Configure the test build with ENABLE_ROSTESTS=ON")
+    mkisofs = stock / "host-tools/bin/mkisofs"
+    compiler = "i686-w64-mingw32-gcc"
+    if not mkisofs.is_file():
+        mkisofs = mkisofs.with_suffix(".exe")
+        compiler = "gcc"
+    entries = (stock / "boot/livecd.Debug.lst").read_text().splitlines()
+    native = {}
+    if not ahk:
+        if stock == tests:
+            # The stock list already contains the test files we select below.
+            entries = [line for line in entries if not line.startswith("reactos/bin/")]
+        registry = catalog()
+        if registry.get("reactos_commit") != test_commit:
+            raise ValueError("Set VMTEST_ROSTESTS_CATALOG to a catalog generated for this revision")
+        if all_visible:
+            cases = visible_cases(registry)
+        selected = select_cases(SMOKE if cases is None else cases, registry)
+        binaries = {case.split(":")[0] for case in selected}
+        paths = media(tests)
+        occupied = {dest.lower() for dest in paths}
+        occupied.update(line.partition("=")[0].lower() for line in entries)
+        for exe, drop in registry["drops"].items():
+            dest = "reactos/bin/" + exe
+            if dest.lower() in occupied:
+                raise ValueError(f"Native test conflicts with CD file: {exe}")
+            paths[dest] = Path(drop["path"])
+        for exe in sorted(binaries):
+            native["reactos/bin/" + exe] = paths["reactos/bin/" + exe]
+        if cases is not None:
+            # The LiveCD also supplies helper DLLs, manifests and testdata.
+            for dest, path in paths.items():
+                if dest.startswith("reactos/bin/suppl/") or dest == "reactos/bin/regtest.cmd":
+                    continue
+                if dest.endswith(".sys") and "kmtest.exe" not in binaries:
+                    continue
+                if dest.removeprefix("reactos/bin/") not in registry["suites"]:
+                    native[dest] = path
+        for path in native.values():
+            if not path.is_file():
+                raise FileNotFoundError(f"Build modules/rostests/all first: {path}")
+    init, = [line for line in entries if line.startswith("reactos/system32/userinit.exe=")]
+    entries.remove(init)
+    boot = (stock / "boot/bootcd.Debug.lst").read_text().splitlines()
+    for file in ("isoboot.bin", "freeldr.sys", "rosload.exe"):
+        entry, = [line for line in boot if line.startswith(f"loader/{file}=")]
+        entries.append(entry)
+    sources = [LAUNCHER.with_name(f) for f in ("ui.c", "clipboard.c", "windows.c", "applications.c")] if ahk else [LAUNCHER]
+    assets = desktop_assets(apps, media_dir) if ahk else {}
+    if reuse:
+        out.mkdir(parents=True, exist_ok=True)
+        inputs = {**native, **assets, "packer": Path(__file__), "mkisofs": mkisofs}
+        inputs.update({p.name: p for p in sources})
+        if ahk:
+            inputs["title.c"] = LAUNCHER.with_name("title.c")
+        recipe = [os_id, tests_id, commit, settings["baud"], ahk, all_visible]
+        if not ahk:
+            recipe.extend([settings["guest_timeout_s"], selected])
+        base_entries = entries.copy()
+        cache_key = input_key(base_entries, inputs, recipe)
+        record_path = out / (cache_key + ".json")
+        if existing := cached_image(record_path):
+            print("Reusing", existing)
+            return existing
+        out = Path(tempfile.mkdtemp(prefix="desktop-" if ahk else "native-", dir=out))
+    else:
+        out.mkdir()
+    runner = out / "runner.exe"
+    if not ahk:
+        lines = [f"#define VMTEST_TIMEOUT_MS {settings['guest_timeout_s'] * 1000}UL",
+                 f"#define VMTEST_BAUD {settings['baud']}UL",
+                 "static struct { char exe[128], list[160], command[256]; } cases[] = {"]
+        for case in selected:
+            exe, name = case.split(":")
+            flag = "--list-all" if exe == "kmtest.exe" else "--list"
+            lines.append(f'    {{"{exe}", "{exe} {flag}", "{exe} {name}"}},')
+        if all_visible:
+            lines.insert(0, "#define VMTEST_DISPATCH 1")
+        (out / "cases.h").write_text("\n".join(lines + ["};", ""]), encoding="ascii")
+    subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", "-I", out, "-o", runner, *sources,
+                    *(["-lgdi32", "-lshell32", "-luser32", "-ladvapi32"] if ahk else [])], check=True)
+    (out / "freeldr.ini").write_text(fr"""[FREELOADER]
+DefaultOS=LiveImg_Debug
+TimeOut=0
+[Display]
+MinimalUI=Yes
+[Operating Systems]
+LiveImg_Debug="ReactOS native tests"
+[LiveImg_Debug]
+BootType=Windows2003
+SystemPath=\reactos
+Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MININT
+""", encoding="ascii")
+    tag = "ui.tag" if ahk else "vmtest.tag"
+    (out / tag).write_text(tests_id, encoding="ascii")
+    files = {"reactos/system32/userinit.exe": runner, "/freeldr.ini": out / "freeldr.ini",
+             "reactos/bin/" + tag: out / tag}
+    files.update(native)
+    if ahk:
+        files["/ui.exe"] = runner
+        title_source = LAUNCHER.with_name("title.c")
+        sources.append(title_source)
+        for suffix in ("", "Lite"):
+            name = f"HelloWorldSpace{suffix}.exe"
+            key = "Apps/" + name
+            if key not in assets:
+                subprocess.run([compiler, "-Os", "-mwindows", "-Wall", "-Wextra",
+                                *(["-DLITE"] if suffix else []), "-o", out / name, title_source], check=True)
+                assets[key] = out / name
+    entries.extend(f"reactos/{key}={path.as_posix()}" for key, path in assets.items())
+    entries.extend(f"{key}={path.as_posix()}" for key, path in files.items())
+    manifest = out / "live.lst"
+    manifest.write_text("\n".join(entries) + "\n", encoding="utf-8")
+    iso = out / ("ahk.iso" if ahk else "rostests.iso")
+    subprocess.run([mkisofs, "-quiet", "-o", iso, "-iso-level", "4",
+                    "-volid", "ReactOS", "-volset", "ReactOS", "-eltorito-platform", "x86",
+                    "-eltorito-boot", "loader/isoboot.bin", "-no-emul-boot", "-boot-load-size", "4",
+                    "-hide", "boot.catalog", "-duplicates-once", "-no-cache-inodes", "-graft-points",
+                    "-path-list", manifest], check=True)
+    hashes = {}
+    for path in [*files.values(), *sources, iso, *([] if ahk else [out / "cases.h"])]:
+        with path.open("rb") as f:
+            hashes[path.name] = hashlib.file_digest(f, "sha256").hexdigest()
+    record = dict(reactos=os_id, tests=tests_id, reactos_commit=commit, sha256=hashes)
+    if ahk:
+        record["assets"] = {}
+        for key, path in assets.items():
+            with path.open("rb") as source:
+                record["assets"][key] = hashlib.file_digest(source, "sha256").hexdigest()
+    if not ahk:
+        for exe in binaries.intersection(registry["drops"]):
+            if hashes[paths["reactos/bin/" + exe].name] != registry["drops"][exe]["sha256"]:
+                raise ValueError(f"Native test changed during packing: {exe}")
+            hashes[exe] = registry["drops"][exe]["sha256"]
+        record["cases"] = selected
+        record["dispatch"] = all_visible
+        record["guest_timeout_s"] = settings["guest_timeout_s"]
+        record["baud"] = settings["baud"]
+    (out / "build.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+    if reuse:
+        if input_key(base_entries, inputs, recipe) != cache_key:
+            raise ValueError("CD inputs changed during packaging")
+        remember(record_path, iso)
+    print(iso)
+    return iso
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ahk", action="store_true", help="Build the Python-controlled desktop test CD")
+    parser.add_argument("--apps", type=Path, help="Private directory of guest application packages")
+    parser.add_argument("--media", type=Path, help="Private directory of guest test inputs")
+    parser.add_argument("--case", action="append", dest="cases", help="Select executable.exe:case (repeatable)")
+    parser.add_argument("--all-visible", action="store_true", help="Wait for pytest to select visible cases by ID")
+    parser.add_argument("--reuse", action="store_true", help="Use OUT as a verified image cache")
+    parser.add_argument("stock", type=Path)
+    parser.add_argument("tests", type=Path, nargs="?")
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    if (args.apps or args.media) and not args.ahk:
+        parser.error("--apps and --media require --ahk")
+    if args.ahk == bool(args.tests) or sum(map(bool, (args.ahk, args.cases, args.all_visible))) > 1:
+        parser.error("use STOCK TESTS OUT for native tests or --ahk STOCK OUT for desktop tests")
+    pack(args.stock.resolve(), (args.tests or args.stock).resolve(), args.out.resolve(), ahk=args.ahk,
+         cases=args.cases, all_visible=args.all_visible, apps=args.apps, media_dir=args.media, reuse=args.reuse)

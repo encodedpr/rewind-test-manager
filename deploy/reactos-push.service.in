@@ -1,0 +1,11 @@
+[Unit]
+Description=Build and test signed ReactOS branch pushes
+
+[Service]
+Type=oneshot
+WorkingDirectory=${VMTEST_ROOT}
+Environment="TMPDIR=${VMTEST_ROOT}/tmp" "PYTHONPATH=${VMTEST_ROOT}/ci/src" GIT_TERMINAL_PROMPT=0
+EnvironmentFile=${VMTEST_ROOT}/worker.env
+UMask=0077
+ExecStart=python3 -B ci/scripts/push_worker.py
+TimeoutStartSec=infinity

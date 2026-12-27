@@ -1,0 +1,39 @@
+# Offline by default. Use VMTEST_ROSTESTS_CONFIG for local path overrides.
+[rostests]
+# Dedicated i386 test executable trees, relative to the repository or absolute.
+native_dirs = ["tests/rostests"]
+# Total guest budget on this machine, including already running VMs.
+max_parallel = 4
+slot_wait_s = 120
+slot_poll_s = 0.5
+iso = ""
+qemu = "qemu-system-i386"
+qemu_img = "" # Empty uses the companion executable beside QEMU.
+vboxmanage = "" # Empty counts VirtualBox processes. Set the CLI path for its inventory too.
+accel = "tcg"
+cpu = "qemu32"
+cpus = 1
+memory_mb = 1024
+scratch_mib = 512 # FAT32 for native and LiveCD workers
+vga = "std"
+boot_key = "spc"
+boot_delay_s = 2
+snapshot = "ready"
+screenshot_on_failure = false
+
+# The guest timeout and baud rate also go into the generated native CD.
+guest_timeout_s = 90
+baud = 115200
+case_timeout_s = 100
+batch_timeout_s = 240
+boot_timeout_s = 110
+connect_timeout_s = 15
+disk_timeout_s = 30
+monitor_timeout_s = 35
+shutdown_timeout_s = 8
+kill_timeout_s = 10
+debug_timeout_s = 2
+debug_poll_s = 0.05
+serial_poll_s = 0.5
+serial_byte_delay_s = 0.01
+monitor_poll_s = 0.01

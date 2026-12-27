@@ -1,0 +1,152 @@
+"""Python ports of the ahk_tests desktop and installer cases.
+
+Installer steps adapted from Edijs Kolesnikovics and the ReactOS contributors,
+LGPL-2.1-or-later. The source revision and original runners are in catalog.json.
+"""
+import json
+import ntpath
+import os
+from pathlib import Path
+import tomllib
+
+import pytest
+
+from . import apps_a, apps_b
+from .desktop import Application
+
+CATALOG = json.loads(Path(__file__).with_name("catalog.json").read_text(encoding="utf8"))
+SCENARIOS = {**apps_a.CASES, **apps_b.CASES}
+
+
+def desktop_config():
+    if config := os.getenv("VMTEST_AHK_CONFIG"):
+        return tomllib.loads(Path(config).read_text(encoding="utf8"))
+    return {}
+
+
+def installed_settings():
+    options = desktop_config().get("installed")
+    if options is not None and (not isinstance(options, dict) or options.get("target") not in ("reactos", "ws2003")):
+        raise ValueError("Expected installed target reactos or ws2003")
+    return options
+
+
+def media_manifest(image):
+    return json.loads(Path(image).with_name("build.json").read_text(encoding="utf8"))
+
+
+def preflight(key, label):
+    image = os.getenv("VMTEST_AHK_ISO")
+    if not image:
+        pytest.skip("Select a private UI CD with VMTEST_AHK_ISO")
+    variable = apps_b.PRIVATE_INPUTS.get(SCENARIOS.get((key, label)))
+    if variable and not os.getenv(variable):
+        pytest.skip(f"Missing private fixture input {variable}")
+    suite = CATALOG["suites"][key].copy()
+    data = desktop_config()
+    overrides = data.get("suite", {}).get(key, {})
+    if {"baseline", "reuse_snapshot"} & overrides.keys():
+        raise ValueError("The desktop baseline is shared by the whole session")
+    settings = {**data.get("desktop", {}), **overrides}
+    timeout = settings.setdefault("install_timeout_s", 120)
+    if type(timeout) is not int or timeout <= 0:
+        raise ValueError("install_timeout_s must be a positive integer")
+    path = Path(image)
+    manifest = media_manifest(path)
+    if "exe" not in suite:
+        return suite, settings, manifest["sha256"][path.name]
+    if label == "2.space_lite":
+        suite["exe"] = r"{apps}\HelloWorldSpaceLite.exe"
+    if "package" in suite:
+        suite["package"] = settings.get("package", suite["package"])
+        required = suite["package"]
+    else:
+        required = ntpath.basename(suite["exe"])
+    packages = [required]
+    if label != "1.install" and "fixture_program" in settings:
+        packages.append(settings["fixture_program"])
+    for name in packages:
+        if not name or ntpath.basename(name) != name or '"' in name:
+            raise ValueError("Expected a guest package filename")
+        if "Apps/" + name not in manifest.get("assets", {}):
+            pytest.skip(f"Missing guest package Apps/{name}")
+    return suite, settings, manifest["sha256"][path.name]
+
+
+def install(app, suite, package):
+    """Exercise the wizard on a clean guest and verify installation independently."""
+    # MSXML and VB controls also ship these DLLs with the OS. Their original
+    # tests require the success page and a surviving DLL even on a clean guest.
+    if not suite.get("inbox_dll"):
+        assert not app.exists(app.exe), f"Installation target already exists on the baseline: {app.exe}"
+    if package.lower().endswith(".msi"):
+        app.run(f'msiexec.exe /i "{package}"')
+    else:
+        app.run(f'"{package}"')
+    timeout = app.settings["install_timeout_s"]
+    for title, text, *steps in suite["pages"]:
+        app.wait(title, text, timeout=timeout)
+        for step in steps:
+            if isinstance(step, str):
+                app.click(step)
+                continue
+            action, *args = step
+            if action == "keys":
+                app.keys(args[0])
+            elif action == "set":
+                app.set_text(args[0], args[1].format_map(app.settings))
+            elif action == "optional_check":
+                if app.visible(args[0]):
+                    app.check(args[0], True)
+            elif action in ("check", "uncheck"):
+                app.check(args[0], action == "check")
+            elif action == "close":
+                app.close()
+            elif action == "run":
+                app.until(lambda: app.exists(args[0]), "Missing extracted runtime", timeout=timeout)
+                app.run(args[0])
+            else:
+                raise ValueError(f"Unknown installer operation {action}")
+    app.gone(title, text, timeout=timeout)
+    if reg := suite.get("registry"):
+        app.until(lambda: app.reg(*reg), f"Missing installation registry value {reg[-1]}", timeout=timeout)
+    app.until(lambda: app.exists(app.exe), f"Missing installed file {app.exe}", timeout=timeout)
+
+
+def exercise(guest, key, label, suite, settings):
+    app = Application(guest, suite, settings)
+    windows = app.rpc("env", "SystemRoot")
+    defaults = dict(windows=windows, apps=ntpath.join(windows, "Apps"),
+                    media=ntpath.join(windows, "Media"), desktop=r"C:\Desktop",
+                    programs=app.rpc("env", "ProgramFiles"), temp=app.rpc("env", "TEMP"),
+                    appdata=app.rpc("env", "APPDATA"))
+    if installed_settings():
+        # The adapter redirects APPDATA on the LiveCD. Installed shells and
+        # applications using SHGetFolderPath still use the user's profile.
+        folders = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"
+        for name in ("Desktop", "AppData"):
+            path = app.reg("HKCU", folders, name)
+            if path.lower().startswith("c:\\"):
+                defaults[name.lower()] = path
+    app.settings = {**defaults, **settings}
+    app.exe = settings.get("exe", suite["exe"]).format_map(app.settings)
+    app.mkdir(app.value("desktop"))
+    if "package" in suite:
+        package = ntpath.join(app.value("apps"), suite["package"])
+        assert app.exists(package), f"CD manifest does not match {package}"
+        if key == "Tile World/1.3.0":
+            dest = ntpath.dirname(app.exe)
+            app.mkdir(dest)
+            target = ntpath.join(dest, suite["package"])
+            app.copy(package, target)
+            package = target
+        install(app, suite, package)
+    if label != "1.install":
+        if program := settings.get("fixture_program"):
+            helper = ntpath.join(app.value("apps"), program)
+            assert app.exists(helper), f"Missing guest fixture {helper}"
+            app.run(f'"{helper}"')
+        if key == "WinRAR/3.80" and label == "4.drag_and_drop" and not app.running("explorer.exe"):
+            app.run(f'"{windows}\\explorer.exe"')
+            app.wait("ahk_class Progman", active=False)
+        SCENARIOS[key, label](app)

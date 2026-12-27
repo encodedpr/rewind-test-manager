@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+(( EUID != 0 && $(id -g) != 0 )) || { echo "Run as a non-root user" >&2; exit 1; }
+sha=${1:-}
+mode=${2:-full}
+[[ $sha =~ ^[0-9a-f]{40}$ && ( $mode == full || $mode == smoke ) && $# -le 3 ]] ||
+    { echo "usage: build.sh SHA [smoke]" >&2; exit 2; }
+root=$(realpath ..)
+job="$PWD/jobs/$sha"
+repo="$root/reactos.git"
+test "$(git -C "$repo" rev-parse --verify "$sha^{commit}")" = "$sha"
+case $(findmnt -n -o FSTYPE -T "$PWD") in ramfs|tmpfs) exit 1;; esac
+test "$(df -Pk . | awk 'NR==2 {print $4}')" -gt "${VMTEST_FREE_KIB:-52428800}"
+mkdir -p jobs
+exec 9>"$PWD/jobs/$sha.lock"
+flock -n 9
+for path in "$job" "$job"/{source,source/.git,output}; do
+    test ! -L "$path"
+done
+mkdir -p "$job/output"
+export TMPDIR="$PWD/jobs"
+# Host Git only touches a new checkout. Repeat builds inspect it inside Docker.
+if [[ ! -d $job/source ]]; then
+    git init -q "$job/source"
+    git -C "$job/source" fetch --quiet --depth=1 --no-tags "$repo" "$sha"
+    git -C "$job/source" checkout --quiet --detach "$sha"
+fi
+test -d "$job/source/.git"
+image=$(docker image inspect --format '{{.Id}}' "${VMTEST_BUILDER_IMAGE:-ros-vm-builder:i386}")
+cpus=${VMTEST_BUILD_CPUS:-4}
+memory=${VMTEST_BUILD_MEMORY:-12g}
+[[ $cpus =~ ^[1-9][0-9]*$ ]] || exit 2
+run=(docker run --rm --network none --read-only --cap-drop ALL
+     --security-opt no-new-privileges --user "$(id -u):$(id -g)"
+     --cpus "$cpus" --memory "$memory" --memory-swap "$memory" --pids-limit 512
+     -e CMAKE_BUILD_PARALLEL_LEVEL="$cpus"
+     -e TMPDIR=/tmp -e HOME=/tmp -v /tmp)
+if [[ $# == 3 ]]; then
+    [[ $3 =~ ^[0-9a-f]{64}$ ]] || exit 2
+    run+=(--label "vmtest.job=$3")
+fi
+record="$PWD/jobs/$sha.log"
+{
+    echo "$(date -u +%FT%TZ) $(hostname) $(id -un) $mode $sha $image"
+    sha256sum build.sh Dockerfile gcc12.cmake
+} >> "$record"
+pack=("${run[@]}" -v "$root/ci/src:/ci/src:ro" -v "$root/ci/scripts:/ci/scripts:ro"
+      -v "$root/ci/tests/rostests:/ci/tests/rostests:ro" -v "$root/ci/guest:/ci/guest:ro"
+      -v "$root/ci/rostests.toml:/ci/rostests.toml:ro" -w /ci -e JOB="$job"
+      -e VMTEST_ROSTESTS_CATALOG="$job/catalog.json" -e PYTHONPATH=/ci/src:/ci/scripts)
+if [[ $mode == full && -d $job/cd ]]; then
+    "${pack[@]}" -v "$job:$job:ro" -i "$image" python3 -B - <<'PY'
+import os
+from pathlib import Path
+from run_isolated import native_settings, read, sha256, verify
+
+job = Path(os.environ["JOB"])
+image = job / "cd/rostests.iso"
+state = verify(image, native_settings())
+if state["reactos_commit"] != job.name or (
+    read(image.with_name("build.json"))["sha256"]["runner.c"] != sha256(Path("/ci/guest/runner.c"))
+):
+    raise ValueError("Existing CD revision or launcher mismatch")
+print("Reusing verified CD", state)
+PY
+    exit 0
+fi
+targets=(livecd bootcd modules/rostests/all)
+if [[ $mode == smoke ]]; then targets=(ws2_32); fi
+# lwIP generates init.h and lwip.Doxyfile in the source tree.
+"${run[@]}" -v "$job/source:$job/source" -v "$job/source/.git:$job/source/.git:ro" \
+    -v "$PWD/gcc12.cmake:/gcc12.cmake:ro" -v "$job/output:$job/output" \
+    -w "$job" -e SHA="$sha" "$image" bash -ec '
+    test "$(git -C source rev-parse HEAD)" = "$SHA"
+    df -hT "$TMPDIR" output
+    case $(findmnt -n -o FSTYPE -T "$TMPDIR") in tmpfs|ramfs) exit 1;; esac
+    i686-w64-mingw32-gcc --version
+    # GCC 12 crashes in the dominator pass on UCRT winapi_thunks.cpp.
+    cmake -S source -B output -G Ninja -DCMAKE_TOOLCHAIN_FILE=toolchain-gcc.cmake \
+        -DCMAKE_CXX_FLAGS=-fno-tree-dominator-opts \
+        -DCMAKE_PROJECT_REACTOS_INCLUDE=/gcc12.cmake \
+        -DARCH=i386 -DCMAKE_BUILD_TYPE=Debug -DENABLE_ROSTESTS:BOOL=ON
+    cmake --build output --target "$@" -- -k 12
+' build "${targets[@]}"
+if [[ $mode == smoke ]]; then exit 0; fi
+"${pack[@]}" -v "$job:$job" -v "$job/source:$job/source:ro" -v "$job/output:$job/output:ro" \
+    "$image" bash -ec '
+    python3 -B -c "from pathlib import Path; from vmtest.rostests import build_identity; import sys
+job = Path(sys.argv[1])
+if build_identity(job / \"output\")[1] != job.name: sys.exit(\"Wrong source revision\")" "$JOB"
+    python3 -B -m vmtest.rostests "$JOB/output" --output "$VMTEST_ROSTESTS_CATALOG"
+    python3 -B scripts/pack_rostests.py --all-visible "$JOB/output" "$JOB/output" "$JOB/cd"
+'
+echo "$(date -u +%FT%TZ) packed" >> "$record"

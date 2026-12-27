@@ -1,0 +1,21 @@
+services:
+  viewer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    user: "${VMTEST_UID:?Set the worker UID}:${VMTEST_GID:?Set the worker GID}"
+    environment:
+      VMTEST_REPOSITORY: "${VMTEST_REPOSITORY:?Set owner/repository}"
+    command: ["--port", "${VMTEST_PORT:-8765}", "--queue", "/queue", "--key-file", "/run/github-key"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1:${VMTEST_PORT:-8765}:${VMTEST_PORT:-8765}"]
+    mem_limit: "${VMTEST_VIEWER_MEMORY:-512m}"
+    pids_limit: 64
+    volumes:
+      - ../results:/app/results:ro
+      - "${VMTEST_KEY_FILE:?Set an absolute secret file path}:/run/github-key:ro"
+      - ../../queue:/queue
+      - ../../status:/status:ro

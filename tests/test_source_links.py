@@ -1,0 +1,115 @@
+"""Source links use only pinned local Git objects, even in a dirty checkout."""
+import subprocess
+
+import pytest
+
+from vmtest.source_links import annotate_sources
+
+
+COMMIT = "a" * 40
+
+
+def case(command, commit=COMMIT):
+    return dict(native_selected=True, command=command, reactos_commit=commit)
+
+
+@pytest.fixture
+def checkout(monkeypatch):
+    def git(args, **kwargs):
+        if "config" in args:
+            return b"https://github.com/example/reactos.git\n"
+        if "cat-file" in args:
+            assert kwargs["input"] == f"{COMMIT}:modules/rostests/winetests/k/x.c\n".encode()
+            source = b"/* test */\nok(0, \"failed\");\n"
+            return f"{COMMIT} blob {len(source)}\n".encode() + source + b"\n"
+        assert "grep" in args and "--no-lazy-fetch" in args
+        if COMMIT not in args:
+            raise subprocess.CalledProcessError(128, args)
+        return "".join(f"{COMMIT}:modules/rostests/{s}\n" for s in (
+            "winetests/k/CMakeLists.txt:1:add_executable(k_winetest x.c)",
+            "winetests/k/x.c:10:START_TEST(version)",
+            "winetests/k/x.c:15:START_TEST(dup)",
+            "winetests/k/x.c:20:START_TEST(dup)",
+            "apitests/k/CMakeLists.txt:1:add_executable(k_apitest x.c)",
+            "apitests/k/x.c:12:START_TEST(version)",
+            "apitests/k/CMakeLists.txt:3:    tests.c)",
+            "apitests/k/tests.c:14:START_TEST(remote)",
+            "apitests/k/dll/api.c:16:START_TEST(remote)",
+            "apitests/k/CMakeLists.txt:2:    ../crt/common.c",
+            "apitests/crt/common.c:11:START_TEST(shared)",
+            "kmtests/CMakeLists.txt:1:add_executable(kmtest x.c)",
+            'kmtests/kmtest_drv/testlist.c:12:    { "RtlMemoryKM", Test_RtlMemory },',
+            "kmtests/rtl/RtlMemory.c:15:START_TEST(RtlMemory)",
+            "kmtests/CMakeLists.txt:2:    io/Example_user.c",
+            "kmtests/CMakeLists.txt:3:    io/Example.c",
+            'kmtests/kmtest/testlist.c:15:    { "Example", Test_Example },',
+            "kmtests/io/Example_user.c:18:START_TEST(Example)",
+            "kmtests/io/Example.c:25:START_TEST(Example)",
+        )).encode()
+    monkeypatch.setattr(subprocess, "check_output", git)
+
+
+def test_pinned_function_per_target(checkout):
+    rows = [case(cmd) for cmd in ("k_winetest.exe version", "k_apitest.exe version",
+                                  "k_apitest.exe shared", "kmtest.exe RtlMemoryKM")]
+    annotate_sources(rows)
+    path = "modules/rostests/winetests/k/x.c"
+    assert rows[0]["test_source"] == dict(
+        path=path, line=10, function="START_TEST(version)",
+        url=f"https://github.com/example/reactos/blob/{COMMIT}/{path}#L10")
+    assert rows[1]["test_source"]["line"] == 12
+    assert rows[2]["test_source"]["line"] == 11
+    assert rows[3]["test_source"]["function"] == "START_TEST(RtlMemory)"
+
+
+def test_no_guess_on_ambiguity_or_missing_revision(checkout):
+    rows = [case("k_winetest.exe dup"), case("other.exe version"),
+            case("k_winetest.exe version", "f" * 40),
+            case("k_winetest.exe version", "--help"), {}]
+    annotate_sources(rows)
+    assert not any("test_source" in row for row in rows)
+
+
+def test_ignore_malformed_metadata_and_untrusted_origin(checkout, monkeypatch):
+    rows = [case("k_winetest.exe version", 123), case(["k_winetest.exe", "version"])]
+    annotate_sources(rows)
+    assert not any("test_source" in row for row in rows)
+
+    def invalid(args, **kwargs):
+        assert "config" in args
+        return b"https://github.com/../reactos.git\n"
+
+    monkeypatch.setattr(subprocess, "check_output", invalid)
+    row = case("k_winetest.exe version")
+    annotate_sources([row])
+    assert "test_source" not in row
+
+
+def test_missing_repository_never_breaks_reporting(tmp_path):
+    row = case("k_winetest.exe version")
+    annotate_sources([row], tmp_path / "absent")
+    assert "test_source" not in row
+
+
+def test_choose_wrapper_when_source_also_has_a_driver_or_dll(checkout):
+    rows = [case("k_apitest.exe remote"), case("kmtest.exe Example")]
+    annotate_sources(rows)
+    assert [row["test_source"]["line"] for row in rows] == [14, 18]
+
+
+def test_first_failure_requires_matching_committed_line_and_local_log(checkout, tmp_path):
+    directory = tmp_path / "results" / "run-merged"
+    directory.mkdir(parents=True)
+    rows = []
+    for i, message in enumerate(("x.c:2", "other.c:2", "x.c:200", "x.c:2")):
+        log = f"../run-subset/evidence-{i:04d}/native/stdout.log"
+        if i == 3:
+            log = "../" + log
+        path = directory / log
+        path.parent.mkdir(parents=True)
+        path.write_bytes(message.encode() + b": Test failed: mismatch\n")
+        rows.append(dict(case("k_winetest.exe version"), raw_stdout=log, outcome="failed"))
+    annotate_sources(rows, directory=directory)
+    assert rows[0]["failure_source"]["line"] == 2
+    assert rows[0]["failure_source"]["url"].endswith("/k/x.c#L2")
+    assert not any("failure_source" in row for row in rows[1:])

@@ -1,0 +1,552 @@
+"""One self-contained navigation and comparison page for saved pytest runs."""
+
+import json
+import math
+import re
+import tempfile
+from html import escape
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .history import _local, summaries
+from .html_report import _page, case_name, case_seconds, check_rate, report_group, run_label
+from .runners import runner_info, runner_label
+
+_MARKER = "<!-- ros-vm-tests run index -->\n"
+
+
+def _seconds(value):
+    if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError("Invalid duration")
+    return round(value, 6)
+
+
+def _record(folder, data):
+    started = datetime.fromisoformat(data["started_utc"])
+    if not started.tzinfo or not _local(folder / "summary.html"):
+        return None
+    if not isinstance(data["cases"], list) or not isinstance(data["status"], str):
+        return None
+    rows, seen, media = [], set(), {}
+    for row in data["cases"]:
+        target, node, suite = row["target"], row["nodeid"], row["suite"]
+        # Older reports stored only the pytest node ID and a suite name.
+        module, _, name = node.partition("::")
+        module = row.get("module", module)
+        name = row.get("test", name)
+        if not all(isinstance(s, str) and s for s in (target, node, module, suite, name)):
+            return None
+        if (target, node) in seen or not re.fullmatch(r"case-[0-9]{4,}\.html", row["html"]):
+            return None
+        seen.add((target, node))
+        if row["outcome"] not in ("passed", "failed", "error", "skipped", "not_run", "xfailed", "xpassed"):
+            return None
+        runner = runner_info(folder, row, media)
+        worker = runner.get("worker")
+        if worker:
+            runner = {k: v for k, v in runner.items() if k != "worker"}
+        elif re.fullmatch(r"desktop-[0-9]+|live|guest-[0-9]+", str(row.get("worker"))):
+            worker = str(row["worker"])
+        description = runner_label(dict(row, runner=runner, module=module))
+        normalized = dict(row, module=module, test=name)
+        module, suite = report_group(normalized)
+        rows.append(dict(target=target, node=node, module=module, suite=suite, name=case_name(normalized),
+                         runner=runner.get("name", description), config=description,
+                         outcome=row["outcome"], time=case_seconds(row), page=row["html"]))
+        if worker:
+            rows[-1]["worker"] = worker
+        native = row.get("native") or {}
+        if native.get("counted") and (rate := check_rate(native.get("assertions"))):
+            rows[-1]["rate"] = rate
+            if native.get("category") == "earlier_failure":
+                rows[-1]["earlierFailure"] = True
+    commits = data.get("reactos_commits", [])
+    return dict(id=folder.name, start=started.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                status=data["status"], time=_seconds(data["duration_s"]), cases=rows, rate=check_rate(data.get("assertions")),
+                revision=", ".join(c for c in commits if re.fullmatch("[0-9a-f]{40}", c)))
+
+
+def _runs(root):
+    records, members = [], set()
+    for folder, data in summaries(root):
+        try:
+            if data.get("runs"):
+                cases = {r["id"]: r for r in data["cases"]}
+                parts = []
+                for n, part in enumerate(data["runs"], 1):
+                    page = f"part-{n:03d}.html"
+                    if part["page"] != page or not _local(folder / page):
+                        raise ValueError("Invalid batch page")
+                    item = _record(folder, dict(part, cases=[cases[i] for i in part["case_ids"]]))
+                    item.update(id=f"{folder.name}-part-{n:03d}", folder=folder.name, page=page,
+                                snapshot=run_label(part))
+                    parts.append(item)
+                members.update(data["sessions"])
+                records.extend(parts)
+                continue
+            run = _record(folder, data)
+        except (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError):
+            continue
+        if run:
+            records.append(run)
+    yield from (run for run in records if run["id"] not in members)
+
+
+def index_runs(root: Path):
+    return sorted(_runs(root), key=lambda r: (r["start"], r["id"]), reverse=True)
+
+
+def index_page(runs=None, *, repository=None):
+    meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Local run history" if runs is not None else "ReactOS test results")
+    if runs is None:
+        source = """document.getElementById('message').textContent='Loading test runs…';
+        const response=await fetch('/api/runs',{cache:'no-store'});
+        if(!response.ok)throw Error('Run history unavailable');
+        const runs=await response.json();
+        const jobs=await (await fetch('/api/jobs',{cache:'no-store'})).json();"""
+    else:
+        source = "const jobs=null; const runs=" + json.dumps(runs, separators=(",", ":")).replace("<", r"\u003c") + ";"
+    script = "(async()=>{\n" + source + "\n" + _SCRIPT + """})().catch(error=>{
+      document.getElementById('message').textContent='Could not load the run history. Refresh to retry.';
+      console.error(error);
+    });"""
+    body = _BODY.replace("{repository}", escape(repository or ""))
+    links = '<a href="index.html">All runs</a>'
+    if repository:
+        links += '<a href="/workers">Workers</a>'
+    return _page(meta, "Test runs", links, body, script, _CSS, api=runs is None)
+
+
+def write_index(root: Path):
+    """Publish a complete snapshot without touching the original reports."""
+    if not _local(root, directory=True):
+        raise ValueError("Expected a local results directory")
+    path = root / "index.html"
+    if path.exists() or path.is_symlink():
+        if not _local(path):
+            raise FileExistsError(f"Unsafe index: {path}")
+        with path.open("rb") as previous:
+            generated = previous.read(len(_MARKER)) == _MARKER.encode()
+        if not generated:
+            raise FileExistsError(f"Refusing to replace a different index: {path}")
+    page = index_page(index_runs(root))
+    with tempfile.TemporaryDirectory(dir=root, prefix=".index-") as tmp:
+        draft = Path(tmp) / "index.html"
+        draft.write_text(_MARKER + page, encoding="utf-8", newline="")
+        draft.replace(path)
+    return path
+
+
+_CSS = """
+.index-head{margin:26px 0 18px;display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.index-filters,.pair{display:grid;gap:12px;align-items:end}
+.index-filters{grid-template-columns:repeat(5,minmax(0,1fr))}
+.index-filters input{display:block;margin-top:5px;width:100%;min-width:0;max-width:none;color:var(--ink);font-weight:400}
+.index-filters input,.index-filters select,.index-filters button,.pair button,.pair select{min-height:40px}
+select:disabled{background:var(--wash);color:var(--muted);opacity:1;cursor:default}
+:focus-visible{outline:3px solid #286f96;outline-offset:2px}
+#jobs{background:var(--wash);padding:12px 16px;margin-bottom:20px;overflow-wrap:anywhere}
+#jobs p{margin:6px 0}
+#jobs a{color:#18567e;text-decoration:underline}
+#active-runs a{display:block;margin:6px 0;color:#18567e}
+#jobs small,.listing small{color:#545c55}
+.listing td.runner{max-width:260px;white-space:normal;min-width:145px;overflow-wrap:anywhere}
+@media(min-width:981px){#list td.runner{width:26%}}
+.listing .checks{max-width:230px;white-space:normal;overflow-wrap:anywhere}
+details summary{cursor:pointer;color:#18567e}
+@media(min-width:851px) and (max-width:1100px){.index-filters{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.pair{grid-template-columns:1fr auto 1fr auto;margin:16px 0 24px;padding:16px;background:var(--wash);border:1px solid var(--rule)}
+.index-filters label,.pair label{min-width:0;color:var(--muted);font-size:12px;font-weight:600}
+label select{display:block;width:100%;margin-top:5px;color:var(--ink);font-weight:400}
+#compare{background:#175941;color:white;border-color:#175941;font-weight:600}
+#compare:hover{background:#103d2e}
+button:disabled{opacity:.5;cursor:default}
+#outcomes{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:12px 0}
+#outcomes label{margin-left:auto}
+#changes{min-width:0;vertical-align:middle;min-height:0;accent-color:var(--green)}
+.listing{overflow-x:auto}
+.listing td{vertical-align:top;padding:11px 10px}
+.listing .name a,.listing a{color:#18567e;text-decoration:underline}
+.listing .name{min-width:160px}
+.listing small,.listing td>a+small,.listing .status+a{display:block;margin-top:3px}
+.listing .status+.status{margin-left:8px}
+.listing .selected{background:#edf5f0}
+.listing .selected td:first-child{box-shadow:inset 3px 0 var(--green)}
+.listing button{min-height:26px;padding:2px 8px}
+#message{padding:20px 0}
+@media(max-width:850px){
+ .index-filters,.pair{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ .pair label{grid-column:span 2}
+ .pair #swap{grid-row:3}
+ .listing td{padding:4px 6px}
+ .listing .selected td:first-child{box-shadow:none}
+}
+@media(max-width:540px){
+ .index-filters{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+ .index-filters label:nth-child(3),.index-filters label:nth-child(4),.index-filters label:last-child,.index-filters button{grid-column:span 2}
+ .listing td.runner{max-width:none}
+ .listing button{min-height:40px}
+}
+@media(max-width:740px){
+ #list tr{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:3px 10px;align-items:center;padding:12px 6px}
+ #list td{padding:0;min-width:0}
+ #list .name{grid-area:1/1;margin:0}
+ #list .num{grid-area:1/2}
+ #list td:last-child{grid-area:1/3}
+ #list td:first-child{grid-area:2/1/3/-1}
+ #list td:nth-child(4){grid-area:3/1/4/-1;margin:4px 0}
+ #list td.runner{grid-area:4/1/5/-1;max-width:none;color:var(--muted);font-size:13px}
+ #list td>a+small,#list .runner>small,#list .checks{display:inline;margin-left:10px}
+ #list .runner details{display:inline-block;vertical-align:top;margin:0 0 0 10px;border:none}
+ #list .runner details[open]{display:block;margin:4px 0 0}
+ #list .runner summary{padding:0}
+ #list button{min-height:32px}
+ #diff td:nth-child(4):before{content:"Baseline · "}
+ #diff td:nth-child(5):before{content:"Compared · "}
+ #diff td:nth-child(6):before{content:"Time change · "}
+ #diff td:nth-child(n+4){flex-basis:100%}
+ #diff td:nth-child(n+4) small{display:inline;margin-left:8px}
+}
+"""
+
+_BODY = """
+<div class="index-head"><h1>Test runs</h1><output id="count" aria-live="polite"></output></div>
+<section id="jobs" hidden><h2><a href="/workers">Workers and queue</a></h2><div id="activity"></div>
+<small>{repository} · All branches · Active tests update automatically.</small></section>
+<section id="live" hidden><h2>Live progress</h2><div id="active-runs"></div></section>
+<div class="index-filters">
+<label>Search<input type="search" id="q" placeholder="Test, run ID or UTC time"></label>
+<label>ReactOS commit<input type="search" id="commit" placeholder="Full or short SHA" spellcheck="false"></label>
+<label>From (UTC)<input type="datetime-local" id="from"></label>
+<label>Through (UTC)<input type="datetime-local" id="to"></label>
+<button id="reset">Reset filters</button>
+<label>OS<select id="target"></select></label>
+<label>VM settings<select id="runner"></select></label>
+<label>Module<select id="module"></select></label>
+<label>Suite<select id="suite"></select></label>
+<label>Test<select id="test"></select></label>
+
+</div>
+<div class="pair">
+<label>Baseline<select id="before"></select></label>
+<button id="swap" title="Swap the two runs">Swap</button>
+<label>Compare with<select id="after"></select></label>
+<button id="compare">Compare runs</button>
+</div>
+<section id="history">
+<h2>Run history</h2>
+<p class="compare">Newest first, in UTC. Counts reflect the filters. Open a date for the full report.</p>
+<div class="listing"><table aria-label="Run history">
+<thead><tr><th>Started (UTC)</th><th>OS / VM settings</th><th>Module</th><th>Results</th><th>Time taken</th><th>Compare</th></tr></thead>
+<tbody id="list"></tbody></table></div>
+</section>
+<section id="comparison" hidden>
+<h2>Test comparison</h2>
+<div id="outcomes"><output id="totals" aria-live="polite"></output>
+<label><input type="checkbox" id="changes"> Only changes</label></div>
+<div class="listing"><table aria-label="Compared tests">
+<thead><tr><th>Change</th><th>Module / suite / test</th><th>OS</th><th>Baseline</th><th>Compared run</th><th>Time change</th></tr></thead>
+<tbody id="diff"></tbody></table></div>
+</section>
+<p id="message" role="status"></p>
+<noscript>Enable JavaScript for offline filtering and comparison.</noscript>
+"""
+
+_SCRIPT = r"""
+const $=id=>document.getElementById(id);
+
+const byId=new Map(runs.map(run=>[run.id,run]));
+const fmt=t=>t==null?'—':t>=1?t.toFixed(2)+' s':(1000*t).toFixed(1)+' ms';
+const started=r=>r.start.slice(0,19).replace('T',' ');
+const unique=items=>[...new Set(items)];
+const targets=rows=>unique(rows.map(c=>c.target)).join(', ')||'—';
+const moduleName=m=>m==='tests/test_ahk.py'?'Applications':m.split('/').pop().replace(/\.py$/,'').replace(/^test_/,'');
+const matchId=c=>JSON.stringify([c.target,c.node]);
+function label(r){
+  const modules=unique(r.cases.map(c=>moduleName(c.module)));
+  return started(r)+' · '+(r.snapshot||targets(r.cases))+' · '+(modules.length===1?modules[0]:modules.length+' modules')+' · '+r.status+' · '+r.id.slice(-8);
+}
+function matchesRun(run,commit,from,to){
+  const minute=run.start.slice(0,16);
+  return (!commit||run.revision.split(', ').some(s=>s.startsWith(commit.toLowerCase())))&&
+         (!from||minute>=from)&&(!to||minute<=to);
+}
+function search(run,c,q){
+  return !q||[run.id,started(run),run.start,run.revision,run.snapshot,c.node,c.suite,c.name,c.config,c.worker].some(s=>
+    s&&s.toLowerCase().includes(q.toLowerCase()))||
+    c.suite?.toLowerCase().replaceAll('-','').includes(q.toLowerCase());
+}
+const bad=s=>s==='failed'||s==='error';
+function change(a,b){
+  if(!a)return 'Added';
+  if(!b)return 'Missing';
+  if(a.outcome===b.outcome)return 'Unchanged';
+  if(a.outcome==='passed'&&bad(b.outcome))return 'Regression';
+  if(b.outcome==='passed'&&bad(a.outcome))return 'Recovery';
+  return 'Changed';
+}
+function compareRows(before,after){
+  const a=new Map(before.map(c=>[matchId(c),c])), b=new Map(after.map(c=>[matchId(c),c]));
+  const order=['Regression','Recovery','Changed','Added','Missing','Unchanged'];
+  return unique([...a.keys(),...b.keys()]).map(key=>{
+    const old=a.get(key), now=b.get(key);
+    return {old,now,status:change(old,now)};
+  }).sort((a,b)=>order.indexOf(a.status)-order.indexOf(b.status));
+}
+function element(tag,text,cls=''){
+  const el=document.createElement(tag);
+  el.className=cls; el.textContent=text; return el;
+}
+function link(url,text){
+  const a=element('a',text); a.href=url; return a;
+}
+function cell(tr,text,cls=''){
+  const td=element('td','',cls);
+  td.append(text); tr.append(td); return td;
+}
+function choices(id,options,value,empty){
+  const select=$(id);
+  const items=empty?[new Option(empty,'')]:[];
+  for(const [key,text] of options)items.push(new Option(text,key));
+  select.replaceChildren(...items);
+  select.value=value||'';
+  if(select.selectedIndex<0&&items.length)select.selectedIndex=0;
+  select.disabled=!options.size;
+  return select.value;
+}
+function options(rows,key,title){
+  const distinct=new Map(rows.map(c=>[key(c),title(c)]));
+  return new Map([...distinct].sort((a,b)=>a[1].localeCompare(b[1])));
+}
+function scope(p){
+  for(const k of ['q','commit','from','to'])if($(k).value!==(p.get(k)||''))$(k).value=p.get(k)||'';
+  const q=$('q').value.trim();
+  const group=runs.filter(r=>matchesRun(r,$('commit').value.trim(),$('from').value,$('to').value));
+  let rows=group.flatMap(r=>r.cases.filter(c=>search(r,c,q)));
+  function pick(id,key,title,empty,enabled=true){
+    const opts=enabled?options(rows,key,title):new Map();
+    const v=choices(id,opts,p.get(id),empty);
+    if(v)rows=rows.filter(c=>key(c)===v);
+    return v;
+  }
+  pick('target',c=>c.target,c=>c.target,'All operating systems');
+  pick('runner',c=>c.config,c=>c.config,'All VM settings');
+  const source=p.get('module');
+  if(source&&source.startsWith('tests/')){
+    const old=rows.find(c=>c.node.startsWith(source+'::'));
+    if(old)p.set('module',old.module);
+  }
+  const module=pick('module',c=>c.module,c=>moduleName(c.module),'All modules');
+  const suite=pick('suite',c=>c.suite,c=>c.suite==='Functions'?'Standalone functions':c.suite,
+                   module?'All suites':'Choose a module',!!module);
+  const enable=module&&(suite||p.has('test')||new Set(rows.map(c=>c.node)).size<=100);
+  pick('test',c=>c.node,c=>suite||c.suite==='Functions'||c.name.startsWith(c.suite+'[')?c.name:c.suite+' / '+c.name,
+       enable?'All tests':module?'Choose a suite':'Choose a module',!!enable);
+  const matched=new Set(rows), match=c=>matched.has(c);
+  const visible=group.map(r=>[r,r.cases.filter(match)]).filter(([r,a])=>
+    a.length||(!r.cases.length&&!['target','runner','module','suite','test'].some(k=>$(k).value)&&search(r,{},q)));
+  return {match,visible,group};
+}
+function renderList(visible){
+  const list=$('list');
+  list.replaceChildren();
+  for(const [run,rows] of visible){
+    const tr=element('tr','',run.id===$('after').value?'selected':'');
+    const folder=run.folder||run.id;
+    const first=cell(tr,link(folder+'/'+(run.page||'summary.html'),started(run)));
+    const rev=run.revision.split(', ').map(s=>s.slice(0,12)).join(', ');
+    const meta=element('small',folder.slice(-8)+(rev?' · '+rev:''));
+    meta.title=run.revision; first.append(meta);
+    const target=cell(tr,run.snapshot||targets(rows),'runner');
+    const workers=unique(rows.map(c=>c.worker).filter(Boolean));
+    if(workers.length)target.append(' · '+workers.length+(workers.length===1?' worker':' workers'));
+    const configs=unique(rows.map(c=>c.config));
+    if(configs.length===1)target.append(element('small',configs[0]));
+    if(configs.length>1){
+      const details=element('details','');
+      details.append(element('summary',configs.length+' configurations'));
+      for(const config of configs)details.append(element('small',config));
+      target.append(details);
+    }
+    const modules=unique(rows.map(c=>c.module));
+    const title=modules.length===1?moduleName(modules[0]):modules.length+' modules';
+    const info=cell(tr,title,'name');
+    const single=rows.length===1?rows[0]:null;
+    if(single){
+      const test=element('small','');
+      test.append(link(folder+'/'+single.page,single.name),' · '+fmt(single.time));
+      info.append(test);
+    }
+    const counts=new Map();
+    for(const c of rows)counts.set(c.outcome,(counts.get(c.outcome)||0)+1);
+    const result=cell(tr,'');
+    for(const [key,n] of counts){
+      const color=bad(key)?'fail':key==='passed'?'pass':'skip';
+      result.append(element('span',n+' '+key.replace('_',' '),'status '+color));
+    }
+    if(!rows.length||run.status==='incomplete')result.append(element('small',run.status));
+    const rate=single?single.rate:rows.length===run.cases.length?run.rate:null;
+    if(rate)result.append(element('small',checksLabel(single,rate),'checks'));
+    const measured=rows.filter(c=>c.time!=null);
+    const elapsed=cell(tr,measured.length?fmt(measured.reduce((n,c)=>n+c.time,0)):'—','num');
+    elapsed.append(element('small','Run · '+fmt(run.time)));
+    const pick=element('button','Use run');
+    pick.onclick=()=>{ $('after').value=run.id; $('before').value=''; save(false); $('after').focus() };
+    cell(tr,pick);
+    list.append(tr);
+  }
+}
+function checksLabel(row,rate){
+  return (row?.earlierFailure?'Final summary · earlier failure':'Checks passed')+' '+rate;
+}
+function renderDiff(a,b,match){
+  const changes=compareRows(a.cases.filter(match),b.cases.filter(match));
+  const totals=new Map(), body=$('diff');
+  body.replaceChildren();
+  for(const {old,now,status} of changes){
+    totals.set(status,(totals.get(status)||0)+1);
+    if($('changes').checked&&status==='Unchanged')continue;
+    const tr=element('tr',''), c=now||old;
+    cell(tr,status,'status '+(status==='Regression'?'fail':status==='Recovery'?'pass':''));
+    const info=cell(tr,c.name,'name');
+    info.append(element('small',moduleName(c.module)+' / '+c.suite));
+    cell(tr,c.target);
+    for(const [run,row] of [[a,old],[b,now]]){
+      const td=cell(tr,row?link((run.folder||run.id)+'/'+row.page,row.outcome.replace('_',' ')):'Absent');
+      if(row){
+        td.classList.add('runner');
+        if(row.rate)td.append(element('small',checksLabel(row,row.rate),'checks'));
+        td.append(element('small',[row.outcome==='not_run'?'':fmt(row.time),row.worker,row.config].filter(Boolean).join(' · ')));
+      }
+    }
+    const measured=old&&now&&old.time!=null&&now.time!=null;
+    const delta=measured?now.time-old.time:0;
+    cell(tr,measured?(delta>0?'+':delta<0?'−':'')+fmt(Math.abs(delta)):'—','num');
+    body.append(tr);
+  }
+  $('totals').textContent=[...totals].map(([key,n])=>key+' '+n).join(' · ');
+  $('message').textContent=!changes.length?'No tests match these filters in either run.':
+    !body.children.length?'No changes in matching tests.':'';
+}
+function draw(){
+  const p=new URLSearchParams(location.hash.slice(1)), {match,visible,group}=scope(p);
+  const comparing=p.get('view')==='compare'&&['before','after'].every(k=>group.includes(byId.get(p.get(k))));
+  const menu=new Map(visible.map(([r])=>[r.id,label(r)]));
+  if(comparing)for(const k of ['before','after']){
+    const r=byId.get(p.get(k)); menu.set(r.id,label(r));
+  }
+  const after=choices('after',menu,p.get('after'));
+  const ids=new Set((byId.get(after)?.cases||[]).filter(match).map(matchId));
+  const previous=visible.find(([r,rows])=>r.start<byId.get(after).start&&rows.some(c=>ids.has(matchId(c))));
+  const other=visible.find(([r])=>r.id!==after);
+  const requested=p.get('before');
+  const before=choices('before',menu.size>1?menu:new Map(),menu.has(requested)&&requested!==after?requested:(previous||other)?.[0].id,
+                       menu.size>1?'':'No baseline available');
+  $('before').dataset.selected=before;
+  $('after').dataset.selected=after;
+  const show=comparing&&before&&before!==after;
+  $('history').hidden=show;
+  $('comparison').hidden=!show;
+  $('compare').textContent=show?'Run history':'Compare runs';
+  $('compare').disabled=$('swap').disabled=menu.size<2;
+  $('changes').checked=p.has('changes');
+  $('count').textContent=visible.length+' of '+runs.length+' runs · '+
+    visible.reduce((n,[,rows])=>n+rows.length,0).toLocaleString()+' results';
+  $('message').textContent=!runs.length?'No runs yet. Completed reports will appear here.':
+    $('to').value&&$('from').value>$('to').value?'Choose an end time after the start time.':
+    !visible.length?'No matching runs. Try clearing a filter.':visible.length===1?'Comparison needs two matching runs.':'';
+  if(show)renderDiff(byId.get(before),byId.get(after),match);
+  else renderList(visible);
+}
+function save(compare){
+  const p=new URLSearchParams();
+  for(const k of ['q','commit','from','to','target','runner','module','suite','test','before','after']){
+    if($(k).value)p.set(k,$(k).value);
+  }
+  if(compare)p.set('view','compare');
+  if($('changes').checked)p.set('changes','1');
+  const hash=p.toString();
+  if(location.hash.slice(1)===hash)draw();
+  else location.hash=hash;
+}
+$('module').onchange=()=>{ $('suite').value=$('test').value=''; save(!$('comparison').hidden) };
+$('suite').onchange=()=>{ $('test').value=''; save(!$('comparison').hidden) };
+for(const k of ['target','runner','test','q','commit','from','to','changes','before','after'])$(k).onchange=()=>{
+  if((k==='before'||k==='after')&&$('before').value===$('after').value)
+    $(k==='before'?'after':'before').value=$(k).dataset.selected;
+  save(!$('comparison').hidden);
+};
+$('compare').onclick=()=>save($('comparison').hidden);
+$('swap').onclick=()=>{
+  const previous=$('before').value;
+  $('before').value=$('after').value; $('after').value=previous;
+  save(!$('comparison').hidden);
+};
+$('reset').onclick=()=>{location.hash=''; draw()};
+window.onhashchange=draw;
+if(location.protocol==='http:'||location.protocol==='https:'){
+  async function refreshLive(){
+    try {
+      const response=await fetch('/api/live',{cache:'no-store'});
+      if(!response.ok)return;
+      const active=await response.json();
+      $('active-runs').replaceChildren(...active.map(id=>link(id+'/progress.html',id)));
+      $('live').hidden=!active.length;
+    } catch { /* Keep the last view while the local viewer reconnects. */ }
+    finally {setTimeout(refreshLive,5000)}
+  }
+  refreshLive();
+}
+function activity(items){
+  $('jobs').hidden=false;
+  const box=$('activity');
+  if(box.contains(document.activeElement))return;
+  box.replaceChildren();
+  if(!items.length)box.textContent='Waiting for the first branch push.';
+  for(const job of items.filter((j,i)=>i<3||j.live?.length)){
+    const row=element('p',job.received.slice(0,19).replace('T',' ')+' UTC · '+job.branch+' · ');
+    row.append(link('#commit='+job.sha,job.sha.slice(0,12)),' · ',link('/workers/'+job.id,job.stage));
+    if(job.build){
+      row.append(' · '+(job.build.reused?'Reused build ':'Build ')+fmt(job.build.duration_s));
+      if(job.build.log)row.append(' · ',link(job.build.log,'Build log'));
+      if(job.work_s!=null)row.append(' · Total work '+fmt(job.work_s));
+    }
+    box.append(row);
+    for(const test of job.live||[]){
+      const line=element('p','');
+      const url='/workers/'+job.id+'/'+test.worker+'/'+test.id;
+      line.append(element('strong','● Live ','pass'),link(url,test.name),
+        ' · '+test.worker+' · '+test.run+' · '+fmt(Math.max(0,(Date.now()-Date.parse(test.started))/1000)));
+      box.append(line);
+    }
+  }
+}
+if(jobs){
+  activity(jobs);
+  let current=jobs;
+  async function refresh(){
+    try{
+      const res=await fetch('/api/jobs',{cache:'no-store'});
+      if(!res.ok)throw Error();
+      const next=await res.json();
+      if(next.some(j=>j.ended&&!current.some(old=>old.id===j.id&&old.ended))){
+        const complete=await fetch('/api/runs',{cache:'no-store'});
+        if(!complete.ok)throw Error();
+        runs.splice(0,runs.length,...await complete.json());
+        byId.clear();for(const run of runs)byId.set(run.id,run);
+        draw();
+      }
+      current=next;activity(next);
+    }catch{$('activity').textContent='Live status unavailable. Retrying…'}
+    setTimeout(refresh,document.hidden?20000:4000);
+  }
+  setTimeout(refresh,4000);
+}
+draw();
+"""
+
+
+if __name__ == "__main__":
+    from .config import REPO_ROOT
+
+    print(write_index(REPO_ROOT / "results"))

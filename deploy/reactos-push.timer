@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for new ReactOS webhook deliveries
+
+[Timer]
+OnStartupSec=10s
+OnUnitInactiveSec=15s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

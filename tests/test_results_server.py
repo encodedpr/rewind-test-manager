@@ -1,0 +1,217 @@
+"""Exercise the local results viewer with synthetic reports and no guests."""
+
+import json
+import threading
+from http.client import HTTPConnection
+
+import pytest
+
+from vmtest.results_server import make_server
+
+
+@pytest.fixture
+def viewer(tmp_path):
+    with make_server(tmp_path, 0) as server:
+        address, port = server.server_address
+        assert address == "127.0.0.1"
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+
+        def request(path, *, host=None, method="GET"):
+            conn = HTTPConnection(address, port, timeout=3)
+            try:
+                conn.request(method, path, headers={} if host is None else {"Host": host})
+                response = conn.getresponse()
+                assert response.getheader("Access-Control-Allow-Origin") is None
+                return response.status, response.read()
+            finally:
+                conn.close()
+
+        try:
+            yield request
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+
+
+def test_dynamic_index_and_local_origin(viewer, tmp_path):
+    for path in ("/", "/index.html"):
+        status, page = viewer(path)
+        assert status == 200 and b"/api/runs" in page
+        assert b"Rewind Test Manager</title>" in page and b"Rewind Test Manager</strong>" in page
+        assert b"Private desktops" not in page and b"/api/live" in page
+    assert json.loads(viewer("/api/runs")[1]) == []
+    run = tmp_path / "run-new"
+    run.mkdir()
+    (run / "summary.html").touch()
+    (run / "summary.json").write_text(json.dumps(dict(
+        started_utc="2026-12-27T00:00:00Z", status="passed", duration_s=1,
+        cases=[dict(target="host", nodeid="test_a.py::test_b", suite="Functions",
+                    html="case-0001.html", outcome="passed", duration_s=1)])))
+    assert [r["id"] for r in json.loads(viewer("/api/runs?refresh=1")[1])] == ["run-new"]
+    for host in ("127.0.0.1", "127.0.0.1:0", "attacker.invalid"):
+        assert viewer("/api/runs", host=host)[0] == 403
+    assert viewer("/api/runs", method="POST")[0] in (405, 501)
+
+
+def test_rewind_titles_and_running_worker_compatibility(viewer, tmp_path):
+    from vmtest.html_report import _page
+    from vmtest.worker_view import worker_page
+
+    meta = dict(started_utc="2026-12-27T00:00:00Z", run_id="run-test")
+    for page in (worker_page(), _page(meta, "Case <1>", "", "")):
+        assert "Rewind Test Manager</title>" in page
+        assert "Rewind Test Manager</strong>" in page
+    root = tmp_path / "run-test"
+    root.mkdir()
+    legacy = (b"<title>Test status \xc2\xb7 ros-vm-tests</title><style>" + b" " * 12000
+              + b"</style></head><body><header><strong>ros-vm-tests</strong></header>"
+                b"<main>ros-vm-tests</main>" + b"x" * 70000)
+    for name in ("progress.html", "summary.html", "part-001.html", "case-0001.html", "0001-debug.txt"):
+        path = root / name
+        path.write_bytes(legacy)
+        status, body = viewer("/run-test/" + name)
+        assert status == 200 and path.read_bytes() == legacy
+        if name.endswith(".html"):
+            assert b"Rewind Test Manager</title>" in body and b"Rewind Test Manager</strong>" in body
+            assert body.endswith(legacy[legacy.index(b"<main>"):])
+        else:
+            assert body == legacy
+
+
+def test_batch_tracks_parallel_sessions_with_overlapping_case_numbers(viewer, tmp_path):
+    from vmtest.live import LiveProgress, BatchProgress
+    root = tmp_path / "run-global-test"
+    root.mkdir()
+    batch = BatchProgress(root)
+    row = dict(id=1, nodeid="tests/test.py::test_native", native=dict(category="assertion_failure",
+        counted=True, assertions=dict(passed=40, executed=42)))
+    desktop = dict(id=1, nodeid="tests/test.py::test_desktop[<x>]")
+    a, b = tmp_path / "run-a", tmp_path / "run-b"
+    a.mkdir()
+    b.mkdir()
+    one, two = LiveProgress(a, 1, root), LiveProgress(b, 1, root)
+    one.start(row, "guest-01", "QEMU")
+    one.finish(row, "failed")
+    one.close()
+    two.start(desktop, "desktop-1", "LiveCD", preparing=True)
+    batch.refresh()
+    assert json.loads(viewer("/api/live")[1]) == ["run-global-test"]
+    page = viewer("/run-global-test/progress.html")[1]
+    assert b"1 / 2 finished" in page and b"Preparing guest" in page
+    assert b"guest-01" in page and b"desktop-1" in page and b"<x>" not in page
+    assert b"40/42 (95.24%)" in page and b"../run-a/case-0001.html" in page
+    assert b"../run-b/case-0001.html" not in page
+    assert viewer("/run-global-test/run-a.state")[0] == 404
+    two.finish(desktop, "passed")
+    two.close()
+    batch.refresh(done=True)
+    page = viewer("/run-global-test/progress.html")[1]
+    assert b"2 / 2 finished" in page and b"../run-b/case-0001.html" in page
+    assert b"Global summary" in page and b"location.reload" not in page
+
+
+def test_pinned_batch_with_legacy_worker_and_group_results(viewer, tmp_path, monkeypatch):
+    from vmtest.live import BatchProgress, LiveProgress, worker_event
+    root, session = tmp_path / "run-global-now", tmp_path / "run-native"
+    root.mkdir()
+    guest = session / "guest-02"
+    guest.mkdir(parents=True)
+    job = "c" * 64
+    monkeypatch.setenv("VMTEST_JOB_ID", job)
+    worker_event(guest, "worker_start")
+    live = LiveProgress(session, 3, root)
+    for i, name in enumerate(("atom", "file", "input"), 1):
+        row = dict(id=i, nodeid=f"tests/test_rostests.py::TestKernel32Wine::test_{name}",
+                   native=dict(category="passed", counted=True, assertions=dict(passed=i, executed=2)))
+        live.start(row, "guest-02", "QEMU")
+        if i < 3:
+            live.finish(row, "failed" if i == 1 else "passed")
+    batch = BatchProgress(root)
+    monkeypatch.delenv("VMTEST_JOB_ID")  # Only the child pytest process gets the job ID.
+    batch.refresh()
+    path = root / "progress.html"
+    for legacy in (False, True):
+        if legacy:
+            state = root / "run-native.state"
+            data = json.loads(state.read_text())
+            data.pop("job")
+            state.write_text(json.dumps(data))
+            path.write_bytes(b"<body><header><strong>ros-vm-tests</strong></header>")
+        original = path.read_bytes()
+        page = viewer("/run-global-now/progress.html")[1].decode()
+        assert path.read_bytes() == original
+        assert 'position:sticky' in page and 'id="active"' in page
+        assert page.index('>input</a>') < page.index('>rostests <small>Wine tests</small>') < page.index('>kernel32_winetest</button>')
+        assert f'href="/workers/{job}/guest-02/3"' in page
+        assert page.count("3/4 (75%)") >= 2 and "2 / 3 finished" in page
+        assert "sessionStorage" in page and 'aria-expanded="false"' in page
+    (root / "summary.html").touch()
+    final = viewer("/run-global-now/progress.html")[1]
+    assert b"Global summary" in final and b"location.reload" not in final
+
+
+def test_stopped_batch_leaves_no_dead_summary_link(viewer, tmp_path):
+    from vmtest.live import BatchProgress
+    root = tmp_path / "run-global-interrupted"
+    root.mkdir()
+    batch = BatchProgress(root)
+    batch.refresh(stopped=True)
+    assert json.loads(viewer("/api/live")[1]) == []
+    page = viewer("/run-global-interrupted/progress.html")[1]
+    assert b"Stopped" in page and b"summary.html" not in page and b"location.reload" not in page
+
+
+def test_live_worker_to_final_case(viewer, tmp_path):
+    from vmtest.live import LiveProgress
+    root = tmp_path / "run-worker"
+    root.mkdir()
+    live = LiveProgress(root, 2)
+    row = dict(id=1, nodeid="tests/test.py::test_one[<x>]")
+    live.start(row, "guest-03", "QEMU · 1 vCPU", preparing=True)
+    assert b"Preparing guest" in viewer("/run-worker/progress.html")[1]
+    live.running(row)
+    assert json.loads(viewer("/api/live")[1]) == ["run-worker"]
+    status, page = viewer("/run-worker/progress.html")
+    assert status == 200 and b"guest-03" in page and b"QEMU" in page
+    assert b"#test-1" in page and b"Running" in page and b"<x>" not in page
+    live.finish(row, "failed")
+    assert b"failed" in viewer("/run-worker/progress.html")[1]
+    (root / "summary.json").write_text("{}")
+    live.close()
+    assert json.loads(viewer("/api/live")[1]) == []
+    assert b"case-0001.html" in viewer("/run-worker/progress.html")[1]
+    assert viewer("/run-worker/progress.tmp")[0] == 404
+
+
+def test_report_links_and_private_artifacts(viewer, tmp_path):
+    guest = "run-one/evidence-0001/guest"
+    network = "20261227-024702-96yks4rs-router"
+    public = ["run-one/summary.html", "run-one/summary.json", "run-one/summary.md",
+              "run-one/case-0001.html", "run-one/case-0001.json", "run-one/0001-debug.txt",
+              "run-one/evidence-0001/native/stdout.log", "run-one/evidence-0001/001-step.png",
+              "run-one/guest-01/boot.log", "run-one/guest/boot.log", "run-one/desktop/guest/boot.log",
+              f"{guest}/boot.log", f"{network}/probe.txt"]
+    private = ["_archive/run-one/summary.html", "run-one/credentials.txt", "run-one/secret.json",
+               "run-one/guest-01/qemu.log", "run-one/guest-01/frames.bin", "run-one/guest-01/scratch.qcow2",
+               f"{guest}/media.json", f"{guest}/scratch.qcow2", f"{network}/media.json",
+               f"{network}/probe.iso", f"{network}/core.exe", f"{network}/lan.pcap"]
+    for name in public + private:
+        file = tmp_path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"sample")
+        status, data = viewer("/" + name)
+        if name in public:
+            assert (status, data) == (200, b"sample")
+        else:
+            assert status == 404
+    for path in (guest, network + "/"):
+        status, body = viewer("/" + path)
+        assert status == 200 and b"media.json" not in body and b".iso" not in body
+        assert b"Rewind Test Manager</title>" in body
+    for path in ("/run-one/", "/run-one/%2e%2e/run-one/summary.html",
+                 "/run-one%5Csummary.html", "/run-one/summary.html%3Aprivate"):
+        assert viewer(path)[0] == 404
+    (tmp_path / "run-one/workers.json").hardlink_to(tmp_path / "run-one/secret.json")
+    assert viewer("/run-one/workers.json")[0] == 404

@@ -1,0 +1,38 @@
+# Copy outside the checkout and set VMTEST_TARGETS to the copy's full path.
+# Replace each placeholder with a dedicated disposable VM and absolute paths.
+# The template overwrites the destination disk. Never use a working desktop.
+# Mount the corresponding ISO yourself and check the actual attachments.
+# Set disposable = true only inside the verified throwaway target's section.
+default = "reactos"
+
+[vm.reactos]
+hypervisor = "vbox"
+name = "REPLACE-ME-disposable-reactos"
+vboxmanage = "VBoxManage"
+disk = "/REPLACE-ME/disposable/reactos.vdi"
+disk_template = "/REPLACE-ME/templates/reactos-clean.vdi.template"
+iso = "/REPLACE-ME/media/reactos.iso"
+
+[vm.xp-sp3]
+hypervisor = "vbox"
+name = "REPLACE-ME-disposable-xp-sp3"
+vboxmanage = "VBoxManage"
+disk = "/REPLACE-ME/disposable/xp-sp3.vdi"
+disk_template = "/REPLACE-ME/templates/xp-sp3-clean.vdi.template"
+iso = "/REPLACE-ME/media/xp-sp3.iso"
+
+[vm.ws2003]
+hypervisor = "vbox"
+name = "REPLACE-ME-disposable-ws2003"
+vboxmanage = "VBoxManage"
+disk = "/REPLACE-ME/disposable/ws2003.vdi"
+disk_template = "/REPLACE-ME/templates/ws2003-clean.vdi.template"
+iso = "/REPLACE-ME/media/ws2003.iso"
+
+[vm.win7-x86]
+hypervisor = "vbox"
+name = "REPLACE-ME-disposable-win7-x86"
+vboxmanage = "VBoxManage"
+disk = "/REPLACE-ME/disposable/win7-x86.vdi"
+disk_template = "/REPLACE-ME/templates/win7-x86-clean.vdi.template"
+iso = "/REPLACE-ME/media/win7-x86.iso"

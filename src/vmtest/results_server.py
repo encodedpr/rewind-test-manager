@@ -1,0 +1,268 @@
+"""Private results viewer, with an optional signed GitHub push receiver."""
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+from . import run_index, worker_view
+from .config import REPO_ROOT
+from .live import BatchProgress
+from .history import _local
+from .html_report import PRODUCT, WORDMARK, _page
+
+
+_RUN = r"run-[a-zA-Z0-9_-]+"
+_REPORT = re.compile(_RUN + r"/(?:progress\.html|part-[0-9]{3,}\.html|summary\.(?:html|json|md)|case-[0-9]{4,}\.(?:html|json)|workers\.json|"
+                     r"(?:guest(?:-[0-9]{2})?|desktop/guest)/boot\.log|"
+                     r"collection-[0-9]+\.txt|[0-9]{4,}-(?:debug|detail|stdout|stderr)\.txt|"
+                     r"evidence-[0-9]{4,}/(?:steps\.log|com1-[\w-]+\.log|[\w -]+\.(?:png|bmp)|"
+                     r"(?:native|list)/(?:stdout\.log|stderr\.log|capture\.json)))")
+_GUEST = re.compile(_RUN + r"/evidence-[0-9]{4,}/guest")
+_NETWORK = re.compile(r"[0-9]{8}-[0-9]{6}-(?:[a-zA-Z0-9_]{8}-)?[a-zA-Z0-9_-]+(?:/installed)?")
+_LOGS = ("serial.log", "probe.txt", "routes.txt", "peer-0.log", "peer-1.log", "iphlpapi.txt", "windows-udp.txt")
+_TYPES = {".html": "text/html; charset=utf-8", ".json": "application/json",
+          ".png": "image/png", ".bmp": "image/bmp"}
+
+
+def _legacy_progress(folder):
+    # The original runner keeps writing its own HTML until the batch ends.
+    batch = BatchProgress(folder)
+    stopped = (folder / "progress.stopped").exists()
+    try:
+        batch.read(stopped)
+        if not batch.total:
+            return
+        job = ""
+        for key, entry in batch.entries.items():
+            worker = entry["worker"]
+            if not re.fullmatch(r"guest-[0-9]{2}", worker):
+                continue
+            session = key.rsplit("-", 1)[0]
+            path = worker_view._safe(folder.parent, f"{session}/{worker}/live.jsonl")
+            event = next(worker_view._events(path), {})
+            if (event.get("run_id") == session and event.get("worker") == int(worker[6:])
+                    and event.get("event") == "worker_start"):
+                job = event.get("job_id", "")
+            break
+        done = (folder / "summary.html").is_file()
+        status = "Batch stopped" if stopped else "Batch complete" if done else "Collected so far"
+        return batch.render(done or stopped, status, job)
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+
+
+def _directory(root, name):
+    if not _local(root, directory=True):
+        raise FileNotFoundError
+    for part in name.split("/"):
+        root /= part
+        if not _local(root, directory=True):
+            raise FileNotFoundError
+    return root
+
+
+def _logs(name):
+    if _GUEST.fullmatch(name):
+        return ("boot.log", "qemu.log")
+    if _NETWORK.fullmatch(name):
+        return _LOGS
+    return ()
+
+
+def validate_repository(name):
+    if not name or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*/(?!\.{1,2}$)[a-zA-Z0-9_.-]+", name):
+        raise ValueError("Expected a GitHub repository in owner/name form")
+    return name
+
+
+def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None, bind="127.0.0.1"):
+    if not _local(root, directory=True):
+        raise ValueError("Expected a local results directory")
+    if queue is not None:
+        validate_repository(repository)
+        if not key or len(key) < 32 or not _local(queue, directory=True):
+            raise ValueError("Expected a local queue and a webhook secret of at least 32 bytes")
+
+    class Viewer(BaseHTTPRequestHandler):
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+                             "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; "
+                             "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            super().end_headers()
+
+        def _text(self, text, kind="text/html; charset=utf-8"):
+            content = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def do_POST(self):
+            if self.path != "/hooks/github" or not key or queue is None:
+                return self.send_error(405)
+            if self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]:
+                return self.send_error(403)
+            size = self.headers.get("Content-Length", "")
+            if (self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding")
+                    or not re.fullmatch("[0-9]{1,8}", size) or int(size) > 25 * 1024 * 1024):
+                return self.send_error(400)
+            body = self.rfile.read(int(size))
+            signature = "sha256=" + hmac.digest(key, body, "sha256").hex()
+            if not hmac.compare_digest(signature.encode(), self.headers.get("X-Hub-Signature-256", "").encode()):
+                return self.send_error(403)
+            try:
+                payload = json.loads(body)
+                if payload["repository"]["full_name"] != repository:
+                    return self.send_error(403)
+                if self.headers.get("X-GitHub-Event") == "push" and not payload.get("deleted"):
+                    ref, sha = payload["ref"], payload["after"]
+                    if not re.fullmatch("[0-9a-f]{40}", sha) or not isinstance(ref, str):
+                        return self.send_error(400)
+                    if ref.startswith("refs/heads/") and sha != "0" * 40:
+                        job = dict(repository=repository, branch=ref[11:], sha=sha,
+                                   received=datetime.now(timezone.utc).isoformat())
+                        path = queue / (hashlib.sha256(body).hexdigest() + ".json")
+                        with tempfile.NamedTemporaryFile(dir=queue, mode="w") as f:
+                            json.dump(job, f)
+                            f.flush()
+                            path.hardlink_to(f.name)
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+            except FileExistsError:
+                pass  # GitHub redelivery of the same signed payload.
+            except (ValueError, TypeError, KeyError, RecursionError):
+                return self.send_error(400)
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self):
+            if (self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
+                    or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+                self.send_error(403)
+                return
+            path = unquote(self.path.partition("?")[0])
+            if path in ("/", "/index.html"):
+                return self._text(run_index.index_page(repository=repository))
+            if path == "/api/runs":
+                return self._text(json.dumps(run_index.index_runs(root), separators=(",", ":")), "application/json")
+            if path == "/api/live":
+                import time
+                active, members = set(), set()
+                for folder in root.glob("run-*"):
+                    if not re.fullmatch(_RUN, folder.name) or (folder / "summary.json").exists():
+                        continue
+                    page = folder / "progress.html"
+                    try:
+                        if _local(folder, directory=True) and _local(page):
+                            if folder.name.startswith("run-global-"):
+                                members.update(p.stem for p in folder.glob("run-*.state") if _local(p))
+                            if not (folder / "progress.stopped").exists() and time.time() - page.stat().st_mtime < 1800:
+                                active.add(folder.name)
+                    except OSError:
+                        continue
+                return self._text(json.dumps(sorted(active - members)), "application/json")
+            if match := re.fullmatch(r"/api/jobs/([0-9a-f]{64})/build\.log", path):
+                try:
+                    log = worker_view.build_log(queue, repository, match[1])
+                    if not log:
+                        return self.send_error(404)
+                    source = log.open("rb")
+                except (OSError, ValueError):
+                    return self.send_error(404)
+                with source:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.writelines(worker_view.build_lines(source))
+                return
+            if match := worker_view.ROUTE.fullmatch(path):
+                if path.startswith("/workers"):
+                    if queue is None:
+                        return self.send_error(404)
+                    return self._text(worker_view.worker_page())
+                try:
+                    jobs = worker_view.jobs(root, queue, repository, *match.groups())
+                except (OSError, ValueError, KeyError, TypeError):
+                    return self.send_error(404)
+                return self._text(json.dumps(jobs), "application/json")
+            try:
+                self._report(path.removeprefix("/"))
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                self.send_error(404)
+
+        def _report(self, path):
+            parent, _, name = path.rpartition("/")
+            directory = path.removesuffix("/")
+            if allowed := _logs(directory):
+                folder = _directory(root, directory)
+                links = []
+                for file in allowed:
+                    try:
+                        if _local(folder / file):
+                            links.append(f'<li><a href="/{directory}/{file}">{file}</a></li>')
+                    except FileNotFoundError:
+                        continue
+                meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id=directory)
+                return self._text(_page(meta, "Run artifacts", '<a href="/">All runs</a>',
+                                        '<h1>Run artifacts</h1><ul>' + "".join(links) + "</ul>"))
+            if not _REPORT.fullmatch(path) and name not in _logs(parent):
+                raise FileNotFoundError
+            file = _directory(root, parent) / name
+            if not _local(file):
+                raise FileNotFoundError
+            with file.open("rb") as source:
+                self.send_response(200)
+                self.send_header("Content-Type", _TYPES.get(file.suffix, "text/plain; charset=utf-8"))
+                self.end_headers()
+                if file.suffix == ".html":
+                    # Already-running workers keep their original template in memory.
+                    # Only adapt the generated header. Leave stored evidence untouched.
+                    prefix = source.read(65536)
+                    old = b"<body><header><strong>ros-vm-tests</strong>"
+                    head, marker, rest = prefix.partition(old)
+                    if marker and b"<main>" not in head:
+                        if name == "progress.html" and parent.startswith("run-global-"):
+                            if page := _legacy_progress(file.parent):
+                                self.wfile.write(page.encode("utf8"))
+                                return
+                        head = head.replace(b"ros-vm-tests</title>", PRODUCT.encode() + b"</title>", 1)
+                        prefix = head + b"<body><header>" + WORDMARK.encode() + rest
+                    self.wfile.write(prefix)
+                shutil.copyfileobj(source, self.wfile)
+
+        def log_message(self, *args):
+            pass  # Keep private report paths out of request logs.
+
+    return ThreadingHTTPServer((bind, port), Viewer)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--container", action="store_true", help="Use the reverse proxy and mounted queue")
+    parser.add_argument("--results", type=Path, default=REPO_ROOT / "results")
+    parser.add_argument("--queue", type=Path)
+    parser.add_argument("--key-file", type=Path)
+    args = parser.parse_args()
+    settings = {}
+    if args.container:
+        if not args.key_file or not args.queue or os.getuid() == 0 or os.getgid() == 0:
+            parser.error("Container mode requires an unprivileged user, --key-file and --queue")
+        settings = dict(bind="0.0.0.0", queue=args.queue, key=args.key_file.read_bytes().strip(),
+                        repository=os.getenv("VMTEST_REPOSITORY"))
+    with make_server(args.results, args.port, **settings) as viewer:
+        viewer.serve_forever()

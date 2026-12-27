@@ -1,0 +1,62 @@
+# Copy outside the checkout. Set both VMTEST_TARGETS and VMTEST_TARGET.
+# Each ISO path is relative to this file or absolute. Use i386 Debug builds.
+# Optional settings inside any [vm.*] table:
+#   source = "source"          # ReactOS checkout for revision metadata
+#   qemu = "qemu-system-i386"  # executable names on PATH or absolute paths
+#   qemu_img = "qemu-img"
+#   vboxmanage = "VBoxManage"
+#   gcc = "i686-w64-mingw32-gcc"
+#   mkisofs = "mkisofs"        # default from the selected build's host-tools
+#   wsl_distro = "REPLACE-ME"  # required for Windows socket peers
+isolated_router = true
+
+[vm.router]
+hypervisor = "qemu"
+name = "router-lab-router"
+forwarding = false
+iso = "REPLACE-ME/candidate/bootcd.iso"
+
+[vm.stock]
+hypervisor = "qemu"
+name = "router-lab-stock"
+forwarding = false
+iso = "REPLACE-ME/stock/bootcd.iso"
+
+[vm.forwarding]
+hypervisor = "qemu"
+name = "router-lab-forwarding"
+forwarding = true
+iso = "REPLACE-ME/candidate/bootcd.iso"
+
+[vm.mtu]
+hypervisor = "qemu"
+name = "router-lab-mtu"
+forwarding = true
+iso = "REPLACE-ME/candidate/bootcd.iso"
+wan_nic = "rtl8139"
+
+[vm.gateway]
+hypervisor = "qemu"
+name = "router-lab-gateway"
+forwarding = true
+iso = "REPLACE-ME/candidate/bootcd.iso"
+gateway_test = true
+
+[vm.load]
+hypervisor = "qemu"
+name = "router-lab-load"
+forwarding = true
+iso = "REPLACE-ME/candidate/bootcd.iso"
+load_test = true
+
+[vm.speed]
+hypervisor = "qemu"
+name = "router-lab-speed"
+forwarding = true
+iso = "REPLACE-ME/candidate/bootcd.iso"
+
+[vm.recovery]
+hypervisor = "qemu"
+name = "router-lab-recovery"
+forwarding = true
+iso = "REPLACE-ME/candidate/bootcd.iso"
