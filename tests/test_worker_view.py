@@ -34,11 +34,14 @@ def test_worker_progress_and_partial_console(tmp_path):
             assert json.loads(get(url))["workers"] == []
             build = status / (job + ".build.log")
             get(url + "/build.log", 404)
-            build.write_text("Compiling foo.c\nAuthorization: Bearer private-value\n<script>bad()</script>\n")
+            build.write_text("Compiling foo.c\nAuthorization: Bearer private-value\n<script>bad()</script>\n"
+                             "-----BEGIN PRIVATE KEY-----\nprivate-value\n-----END PRIVATE KEY-----\n"
+                             "Cookie: session=private-value\nBuild complete\n")
             get("/api/jobs/" + "f"*64 + "/build.log", 404)
             get(url + "/../build.log", 404)
             raw = get(url + "/build.log")
             assert b"Compiling foo.c" in raw and b"private-value" not in raw
+            assert b"Build complete" in raw
             (tmp_path / "linked").hardlink_to(build)
             get(url + "/build.log", 404)
             (tmp_path / "linked").unlink()
@@ -47,7 +50,8 @@ def test_worker_progress_and_partial_console(tmp_path):
             guest = run / "guest-01"
             guest.mkdir(parents=True)
             (run / "workers.json").write_text(json.dumps(dict(arch="amd64", max_parallel=4, workers=3,
-                cpu="qemu64", memory_mb=1536, cpus=2, accel="tcg", scratch_mib=512, secret="never share")))
+                cpu="qemu64", memory_mb=1536, cpus=2, accel="tcg", scratch_mib=512, snapshot_policy="golden",
+                baseline_reused=True, secret="never share")))
             event = dict(job_id=job, worker=1, run_id=run.name, event="case_start",
                          id=33, utc="2026-01-01T00:00:01Z", offset=8,
                          nodeid="tests/test_rostests.py::Test_example::test_version", command="example.exe version")
@@ -59,6 +63,8 @@ def test_worker_progress_and_partial_console(tmp_path):
             assert data["job"]["vm"]["max_parallel"] == 4
             assert data["job"]["vm"]["workers"] == 3
             assert data["job"]["vm"]["arch"] == "amd64"
+            assert data["job"]["vm"]["baseline_reused"] is True
+            assert data["job"]["vm"]["snapshot_policy"] == "golden"
             assert "never share" not in str(data)
             assert json.loads(get("/api/jobs"))[0]["vm"]["memory_mb"] == 1536
             assert b"Max workers" in get("/workers")

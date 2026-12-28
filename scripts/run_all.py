@@ -262,10 +262,22 @@ def finish(output, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Private lab TOML file")
-    parser.add_argument("--target", choices=("reactos", "ros-amd64", "w2k3"), default="reactos")
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument("--target", choices=("reactos", "ros-amd64", "w2k3"), default="reactos")
+    select.add_argument("--profile", help="Use a named profile from settings/worker.json")
+    parser.add_argument("--deployment", type=Path, default=REPO_ROOT.parent)
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--check-apps", action="store_true", help="Inventory local requirements without booting")
     args = parser.parse_args()
+    profile = None
+    if args.profile is not None:
+        from vmtest import admin
+        managed = admin.load(args.deployment)
+        profile = managed["targets"].get(args.profile)
+        if not profile or not profile["enabled"]:
+            print("Skipping disabled or missing target profile")
+            return 0
+        args.target = profile["os"]
     config = tomllib.loads(args.config.read_text(encoding="utf8"))
     if args.target != "reactos" and not config.get("target", {}).get(args.target):
         print(f"Skipping {args.target} without a configured target")
@@ -282,6 +294,9 @@ def main():
         report.write_text(json.dumps(data, indent=2), encoding="utf8")
         print(len(data["cases"]), "cases,", len(data["missing_packages"]), "missing packages", report)
         return 0
+    policy = (profile or lab).get("snapshot_policy", "golden")
+    if policy not in ("golden", "worker"):
+        parser.error("snapshot_policy must be golden or worker")
     lab["stage_only"] = args.stage_only
     key = "desktop_iso" if args.target == "w2k3" else "iso"
     if not args.stage_only or args.target == "w2k3":
@@ -303,6 +318,16 @@ def main():
         os.environ["VMTEST_QEMU"] = lab["qemu"]
     if "settings" in lab:
         os.environ["VMTEST_ROSTESTS_CONFIG"] = str(Path(lab["settings"]).resolve())
+    if profile:
+        values = {"max_parallel": managed["workers"]}
+        if args.target != "w2k3":
+            overrides = managed | profile
+            values.update({k: overrides[k] for k in admin.NATIVE})
+        if lab.get("settings"):
+            values = tomllib.loads(Path(lab["settings"]).read_text(encoding="utf8"))["rostests"] | values
+        path = work / "profile.toml"
+        path.write_text("[rostests]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items()), encoding="utf8")
+        os.environ["VMTEST_ROSTESTS_CONFIG"] = str(path)
     if "arch" in lab:
         os.environ["VMTEST_ARCH"] = lab["arch"]
     if args.target != "w2k3" and ("stock" in lab or "source" in lab):
@@ -336,8 +361,10 @@ def main():
     with global_progress(work) as output:
         if args.target == "w2k3":
             return finish(output, desktop_runs(work, state, cfg["max_parallel"], inputs))
+        golden = cache / "snapshots" / (args.profile or args.target) / cfg["arch"] / read(Path(state["catalog"]))["reactos_commit"]
         native = pytest_run(work, "native", ["tests/test_rostests.py"], VMTEST_ROSTESTS_ISO=state["native"],
-                            VMTEST_ROSTESTS_CATALOG=state["catalog"])
+                            VMTEST_ROSTESTS_CATALOG=state["catalog"],
+                            VMTEST_SNAPSHOT_CACHE=str(golden) if policy == "golden" else "")
         desktops = desktop_runs(work, state, cfg["max_parallel"], inputs) if "desktop" in state else []
         return finish(output, [native, *desktops, host_run(work)])
 

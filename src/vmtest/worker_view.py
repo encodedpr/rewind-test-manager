@@ -148,12 +148,19 @@ def _attempts(status, key, revision):
     return []
 
 
-_SECRET = re.compile(rb"(?i)authorization:|(?:password|passwd|token|secret|api[_-]?key)\s*[:=]|https?://[^/\s]+@")
+_SECRET = re.compile(rb"(?i)(?:authorization|cookie)\s*:|(?:password|passwd|token|secret|api[_-]?key)\s*[:=]|https?://[^/\s]+@")
 
 
 def build_lines(stream):
+    private_key = False
     for line in stream:
-        if _SECRET.search(line):
+        if b"-----BEGIN " in line and b"PRIVATE KEY-----" in line:
+            private_key = True
+            yield b"[private key omitted]\n"
+        if private_key:
+            if b"-----END " in line and b"PRIVATE KEY-----" in line:
+                private_key = False
+        elif _SECRET.search(line):
             yield b"[sensitive line omitted]\n"
         else:
             yield line
@@ -208,8 +215,15 @@ def _vm_settings(root):
         for key in ("arch", "cpu", "accel", "vga"):
             if isinstance(cfg.get(key), str) and re.fullmatch("[A-Za-z0-9_.+-]+", cfg[key]):
                 vm[key] = cfg[key]
+        if cfg.get("snapshot_policy") in ("golden", "worker"):
+            vm["snapshot_policy"] = cfg["snapshot_policy"]
+            vm["baseline_reused"] = cfg.get("baseline_reused") is True
         settings[job] = vm
     return settings
+
+
+def terminal(stage):
+    return stage.startswith("Finished") or stage.endswith("failed") or stage in ("Invalid push", "Cancelled")
 
 
 def jobs(root, queue, repository, job_id=None, worker=None, case=None):
@@ -227,8 +241,12 @@ def jobs(root, queue, repository, job_id=None, worker=None, case=None):
         timeline = list(_events(_safe(status, path.stem + ".jsonl")))
         stage = _tail(_safe(status, path.stem + ".txt")) or "Queued"
         job.update(id=path.stem, stage=stage, started=timeline[0]["utc"] if timeline else None)
-        if timeline and (stage.startswith("Finished") or stage.endswith("failed") or stage == "Invalid push"):
+        if timeline and terminal(stage):
             job["ended"] = timeline[-1]["utc"]
+        elif not terminal(stage) and (queue / (path.stem + ".cancel")).is_file():
+            job["stage"] = "Cancelling"
+        if record.get("profile"):
+            job.update(profile=record["profile"], selected=len(record.get("nodes") or []), action=record["action"])
         _timing(job, timeline, status, path.parent == status / "manual")
         if job_id:
             matches = sorted(_workers(root, job_id, worker, case), key=lambda w: w["started"], reverse=True)
@@ -248,9 +266,12 @@ def jobs(root, queue, repository, job_id=None, worker=None, case=None):
     return sorted(rows, key=lambda job: job["received"], reverse=True)
 
 
-def worker_page():
+def worker_page(*, settings=False):
     meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Native worker history")
-    return _page(meta, "Workers", '<a href="/">Test runs</a><a href="/workers">Workers</a>',
+    links = '<a href="/">Test runs</a><a href="/workers">Workers</a>'
+    if settings:
+        links += '<a href="/admin/">Settings</a>'
+    return _page(meta, "Workers", links,
                  _BODY, _SCRIPT, _STYLE, api=True)
 
 _BODY = """
@@ -291,7 +312,7 @@ const duration=s=>{
 const age=r=>duration((Date.parse(r.ended||new Date().toISOString())-Date.parse(r.started||r.received))/1000);
 const buildLog=j=>j.build?.log?link(j.build.log,'Build log'):'—';
 const live=t=>el('span','● Live · '+t,'live');
-const active=j=>j.stage!=='Queued'&&!j.ended&&!/failed|Finished|Invalid/.test(j.stage);
+const active=j=>j.stage!=='Queued'&&!j.ended&&!/failed|Finished|Invalid|Cancelled/.test(j.stage);
 function table(root,title,columns,rows){
   const block=el('section',''), t=el('table','');
   block.append(el('h2',title));root.append(block);
@@ -304,7 +325,9 @@ function table(root,title,columns,rows){
 function hardware(v){
   if(!v)return '\u2014';
   return [v.arch,v.cpu,v.accel,v.cpus&&v.cpus+' vCPU',v.memory_mb&&v.memory_mb+' MiB RAM',
-          v.vga,v.scratch_mib&&v.scratch_mib+' MiB FAT32'].filter(Boolean).join(' \u00b7 ');
+          v.vga,v.scratch_mib&&v.scratch_mib+' MiB FAT32',
+          v.snapshot_policy==='golden'?(v.baseline_reused?'Golden reused':'Golden created'):
+          v.snapshot_policy==='worker'?'Per worker':''].filter(Boolean).join(' \u00b7 ');
 }
 function render(data){
   const rows=el('div',''), info=el('div',''), origin=el('div','');
@@ -325,6 +348,7 @@ function render(data){
     origin.append(link(base,j.repository+' / '+j.branch),' · ',
        link('https://github.com/'+j.repository+'/commit/'+j.sha,j.sha.slice(0,12)),
        ' · ',stamp(j.received),' · ',j.stage);
+    if(j.profile)origin.append(el('div',j.profile+' · '+j.action+' · '+(j.selected?j.selected+' native tests':'Full run')));
     if(j.vm)origin.append(el('div',hardware(j.vm)+' \u00b7 Max workers '+(j.vm.max_parallel??'\u2014')+
       ' \u00b7 Assigned '+(j.vm.workers??'\u2014')));
     if(worker)origin.append(' · ',link(base+'/'+worker,worker));

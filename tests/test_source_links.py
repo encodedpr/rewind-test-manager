@@ -113,3 +113,19 @@ def test_first_failure_requires_matching_committed_line_and_local_log(checkout, 
     assert rows[0]["failure_source"]["line"] == 2
     assert rows[0]["failure_source"]["url"].endswith("/k/x.c#L2")
     assert not any("failure_source" in row for row in rows[1:])
+
+
+def test_local_history_commit_titles(monkeypatch, tmp_path):
+    from vmtest import source_links
+    def git(repo, *args):
+        if "config" in args:
+            return b"https://github.com/example/reactos.git"
+        assert COMMIT in args and "--bad" not in args
+        return (COMMIT + " Sample subject").encode()
+    monkeypatch.setenv("VMTEST_REACTOS_SOURCE", str(tmp_path))
+    monkeypatch.setattr(source_links, "_git", git)
+    rows = [dict(revision=COMMIT), dict(revision="--bad")]
+    source_links.local_revisions(rows)
+    assert rows[0]["subject"] == "Sample subject"
+    assert rows[0]["commit_url"] == "https://github.com/example/reactos/commit/" + COMMIT
+    assert rows[1] == dict(revision="--bad")

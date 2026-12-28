@@ -16,6 +16,36 @@ def _git(repo, *args, request=None):
         input=request, stderr=subprocess.DEVNULL)
 
 
+def commit_subjects(repo, revisions):
+    commits = {c for c in revisions if re.fullmatch("[0-9a-f]{40}", c)}
+    if not commits:
+        return {}
+    result = _git(repo, "log", "--ignore-missing", "--no-walk", "--format=%H %s", *sorted(commits), "--")
+    subjects = {}
+    for line in result.decode("utf8", "replace").splitlines():
+        sha, _, text = line.partition(" ")
+        if sha in commits and text:
+            subjects[sha] = text[:240]
+    return subjects
+
+
+def local_revisions(rows):
+    repo = os.getenv("VMTEST_REACTOS_SOURCE") or REPO_ROOT.parent / "reactos"
+    if not rows or not Path(repo).is_dir():
+        return
+    try:
+        origin = _git(repo, "config", "--local", "--get", "remote.origin.url").decode().strip()
+        owner = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([a-zA-Z0-9-]+/reactos)(?:\.git)?/?", origin)
+        if owner:
+            subjects = commit_subjects(repo, (r["revision"] for r in rows))
+            for row in rows:
+                sha = row["revision"]
+                if sha in subjects:
+                    row.update(commit_url=f"https://github.com/{owner[1]}/commit/{sha}", subject=subjects[sha])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+
 def _index(repo, commit):
     # Read the actual commit once, independent of the branch or local edits.
     lines = _git(repo, "grep", "--no-color", "-nE",

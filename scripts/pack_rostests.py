@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import mmap
+from datetime import datetime, timezone
 import os
 import subprocess
 import sys
@@ -76,8 +78,57 @@ def desktop_assets(apps, media_dir):
     return assets
 
 
+def stamp_cd(iso, date):
+    """Remove wall-clock dates from mkisofs ISO 9660 descriptors and synthetic directories."""
+    sector = 2048
+    stamp = date.strftime("%Y%m%d00000000").encode("ascii") + b"\0"
+    short = bytes([date.year - 1900, date.month, date.day, 0, 0, 0, 0])
+    with iso.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as cd:
+        def number(pos):
+            return int.from_bytes(cd[pos:pos + 4], "little")
+
+        pos = 16 * sector
+        roots = []
+        while cd[pos + 1:pos + 6] == b"CD001":
+            kind = cd[pos]
+            if kind in (1, 2):
+                for offset in (813, 830, 864):
+                    cd[pos + offset:pos + offset + 17] = stamp
+                roots.append((number(pos + 158), number(pos + 166)))
+            pos += sector
+            if kind == 255:
+                break
+        if not roots or cd[pos:pos + 4] != b"MKI ":
+            raise ValueError("Unexpected mkisofs volume layout")
+        cd[pos + 4:pos + 29] = b" " * 25  # mkisofs command record creation time
+        # mkisofs fingerprints the primary descriptor when it records inode hints.
+        if cd[pos + sector - 3:pos + sector] != bytes(3):
+            cd[pos + sector - 3:pos + sector] = sum(cd[16 * sector:17 * sector]).to_bytes(3, "big")
+        seen = set()
+        while roots:
+            block, size = roots.pop()
+            if block in seen:
+                continue
+            seen.add(block)
+            pos = block * sector
+            end = pos + size
+            if pos < 16 * sector or end > len(cd):
+                raise ValueError("Invalid CD directory")
+            while pos < end:
+                length = cd[pos]
+                if not length:
+                    pos = (pos // sector + 1) * sector
+                    continue
+                if length < 34 or pos + length > end:
+                    raise ValueError("Invalid CD entry")
+                if cd[pos + 25] & 2:
+                    cd[pos + 18:pos + 25] = short
+                    roots.append((number(pos + 2), number(pos + 10)))
+                pos += length
+
+
 def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=None, media_dir=None,
-         reuse=False):
+         reuse=False, reproducible=False):
     settings = native_settings()
     arch = settings["arch"]
     if arch != build_arch(stock) or arch != build_arch(tests):
@@ -161,6 +212,8 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
     else:
         out.mkdir()
     runner = out / "runner.exe"
+    if reproducible and (not all_visible or ahk or reuse):
+        raise ValueError("Reproducible packaging requires a fresh native dispatch CD")
     if not ahk:
         lines = [f"#define VMTEST_TIMEOUT_MS {settings['guest_timeout_s'] * 1000}UL",
                  f"#define VMTEST_BAUD {settings['baud']}UL",
@@ -174,7 +227,7 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         if all_visible:
             lines.insert(0, "#define VMTEST_DISPATCH 1")
         (out / "cases.h").write_text("\n".join(lines + ["};", ""]), encoding="ascii")
-    subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", "-I", out, "-o", runner, *sources,
+    subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", *(["-Wl,--no-insert-timestamp"] if reproducible else []), "-I", out, "-o", runner, *sources,
                     *(["-lgdi32", "-lshell32", "-luser32", "-ladvapi32"] if ahk else [])], check=True)
     if arch == "amd64" and pe_header(runner.read_bytes())[1] != arch:
         raise ValueError("Wrong launcher architecture")
@@ -194,6 +247,10 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
     (out / tag).write_text(tests_id, encoding="ascii")
     files = {"reactos/system32/userinit.exe": runner, "/freeldr.ini": out / "freeldr.ini",
              "reactos/bin/" + tag: out / tag}
+    if reproducible:
+        date = datetime.strptime(os_id[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
+        for path in files.values():
+            os.utime(path, (date.timestamp(), date.timestamp()))
     files.update(native)
     if ahk:
         files["/ui.exe"] = runner
@@ -216,6 +273,8 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
                     "-eltorito-boot", "loader/isoboot.bin", "-no-emul-boot", "-boot-load-size", "4",
                     "-hide", "boot.catalog", "-duplicates-once", "-no-cache-inodes", "-graft-points",
                     "-path-list", manifest], check=True)
+    if reproducible:
+        stamp_cd(iso, date)
     hashes = {}
     for path in [*files.values(), *sources, iso, *([] if ahk else [out / "cases.h"])]:
         with path.open("rb") as f:
@@ -252,6 +311,7 @@ if __name__ == "__main__":
     parser.add_argument("--media", type=Path, help="Private directory of guest test inputs")
     parser.add_argument("--case", action="append", dest="cases", help="Select executable.exe:case (repeatable)")
     parser.add_argument("--all-visible", action="store_true", help="Wait for pytest to select visible cases by ID")
+    parser.add_argument("--reproducible", action="store_true", help="Use build dates for native retry media")
     parser.add_argument("--reuse", action="store_true", help="Use OUT as a verified image cache")
     parser.add_argument("stock", type=Path)
     parser.add_argument("tests", type=Path, nargs="?")
@@ -262,4 +322,5 @@ if __name__ == "__main__":
     if args.ahk == bool(args.tests) or sum(map(bool, (args.ahk, args.cases, args.all_visible))) > 1:
         parser.error("use STOCK TESTS OUT for native tests or --ahk STOCK OUT for desktop tests")
     pack(args.stock.resolve(), (args.tests or args.stock).resolve(), args.out.resolve(), ahk=args.ahk,
-         cases=args.cases, all_visible=args.all_visible, apps=args.apps, media_dir=args.media, reuse=args.reuse)
+         cases=args.cases, all_visible=args.all_visible, apps=args.apps, media_dir=args.media, reuse=args.reuse,
+         reproducible=args.reproducible)

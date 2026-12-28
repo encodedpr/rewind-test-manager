@@ -23,6 +23,7 @@ cache = "results/cache"
 results = "results"
 settings = "results/vm.toml"
 desktops = false
+snapshot_policy = "golden" # Or "worker" for an independent boot per native worker.
 # Paste iso and catalog from --stage-only here for the i386 run.
 apps = "results/Apps"
 media = "../ahk_tests/Media"
@@ -55,6 +56,8 @@ python -B scripts/run_all.py results/lab.toml --target w2k3
 ```
 
 Runs skip targets without a readable, nonempty ISO. Staging refreshes the catalog and reuses unchanged media without starting guests. Set `iso` and `catalog` per ReactOS architecture. Add `desktop_iso` for Apps.
+
+For native runs, `golden` saves one clean boot per target and build under `cache/snapshots`. Workers restore private copies before every case. Retries reuse it if the media, QEMU and VM settings still match. Override `snapshot_policy` inside a target table or in **Admin → VM targets** for managed jobs.
 
 ReactOS uses FAT32. AMD64 runs native and host tests. The ReactOS MinGW AMD64 build omits kmtests. Server 2003 runs the installed App cases on a verified private snapshot and accepts NTFS. Use a prepared `[installed]` profile with `target = "ws2003"`, pinned raw disk, startup sequence and the `[desktop.baseline]` printed by [prepare_desktop.py](scripts/prepare_desktop.py). Keep the CD, snapshot and isolation proof together.
 

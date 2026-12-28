@@ -65,6 +65,23 @@ def test_reject_different_push(image, harness):
         job.main([str(image), "--revision", "b" * 40, "--preflight"])
 
 
+def test_subset_checks_packed_cases_and_omits_host(image, harness, monkeypatch):
+    from contextlib import nullcontext
+    nodes = ["tests/test_rostests.py::Test_sample::test_two"]
+    selection = image.with_name("nodes.json")
+    calls = []
+    monkeypatch.setattr(job, "pytest_run", lambda work, kind, chosen, **kw: calls.append((kind, chosen)))
+    monkeypatch.setattr(job, "finish", lambda output, runs: 0)
+    monkeypatch.setattr(job, "global_progress", lambda work: nullcontext(work))
+    for chosen in [[], ["--version"], ["tests/test_rostests.py::Test_sample::test_disabled"], nodes*2]:
+        selection.write_text(json.dumps(chosen))
+        with pytest.raises(ValueError):
+            job.main([str(image), "--selection", str(selection)])
+    selection.write_text(json.dumps(nodes))
+    assert job.main([str(image), "--selection", str(selection)]) == 0
+    assert calls == [("native", nodes)]
+
+
 def test_private_catalog_path(image, harness, monkeypatch):
     registry = image.with_name("catalog.json").rename(image.with_name("private.json"))
     monkeypatch.setenv("VMTEST_ROSTESTS_CATALOG", str(registry))

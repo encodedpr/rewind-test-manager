@@ -57,15 +57,20 @@ def _local(path, directory=False):
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
-def summaries(root: Path):
+def summaries(root: Path, *, members=None):
     """Read only direct, local run summaries, even while other runners are writing."""
     try:
         if not _local(root, directory=True):
             return
         folders = list(root.glob("run-*"))
+        if members is not None:
+            # The index adds each valid batch's source sessions as we go.
+            folders.sort(key=lambda folder: not folder.name.startswith("run-global-"))
     except OSError:
         return
     for folder in folders:
+        if members is not None and folder.name in members:
+            continue
         if not re.fullmatch(r"run-[a-zA-Z0-9_-]+", folder.name):
             continue
         path = folder / "summary.json"

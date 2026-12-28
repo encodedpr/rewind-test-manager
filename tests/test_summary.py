@@ -755,3 +755,46 @@ def test_categories_distinguish_guest_suites_and_offline_checks():
     for suite, label in [("kmtest", "Kernel tests"), ("foo_winetest", "Wine tests"),
                          ("foo_apitest", "API tests"), ("new", "Other native")]:
         assert test_kind(dict(module="tests/test_rostests.py", suite=suite)) == label
+
+
+def test_native_run_uses_golden_digest_or_groups_independent_boots_by_media():
+    from vmtest.report import run_key
+    row = dict(target="reactos", snapshot_kind="native", iso_sha256="a"*64)
+    assert run_key(dict(row, snapshot_id="b"*64))[4] == "b"*64
+    assert run_key(dict(row, snapshot_id="guest-01/ready"))[4] == "a"*64
+
+
+def test_history_shows_profile_commit_and_expandable_modules(tmp_path):
+    from vmtest import run_index
+    status = tmp_path / "status"
+    status.mkdir()
+    sha, job = "d"*40, "e"*64
+    (status / "subjects.json").write_text(json.dumps({sha: "Fix <test> " + "x"*130}))
+    (status / (job + ".profile.json")).write_text(json.dumps({"profile": "small"}))
+    rows = [dict(revision=sha, job=job), dict(revision="", job=None)]
+    run_index.annotate(rows, status, "example/os")
+    assert rows[0]["profile"] == "small"
+    assert rows[0]["commit_url"] == f"https://github.com/example/os/commit/{sha}"
+    assert rows[0]["subject"].startswith("Fix <test>")
+    assert "profile" not in rows[1] and "subject" not in rows[1]
+    page = run_index.index_page(rows)
+    assert "Fix <test>" not in page
+    assert "module-list" in page and "OS / VM settings" not in page
+
+
+def test_history_boot_error_uses_only_matching_staged_cd(tmp_path):
+    from vmtest.run_index import _record
+    run = tmp_path / "run-global-isolated-batch"
+    work = tmp_path / "isolated-batch"
+    source = tmp_path / "run-worker"
+    for path in (run, work, source):
+        path.mkdir()
+    (run / "summary.html").touch()
+    (work / "stage.json").write_text(json.dumps(dict(iso_sha256="a"*64, reactos_commit="b"*40)))
+    case = dict(target="reactos", nodeid="tests/test_rostests.py::test_x", source_run=source.name,
+                suite="Suite", html="case-0001.html", duration_s=0, outcome="error")
+    data = dict(target="reactos", started_utc="2026-12-27T00:00:00Z", duration_s=1, cases=[case], status="error")
+    for digest in ("c"*64, "a"*64):
+        (source / "workers.json").write_text(json.dumps(dict(iso_sha256=digest, job_id="d"*64)))
+        row = _record(run, data)
+        assert row["revision"] == ("b"*40 if digest=="a"*64 else "")

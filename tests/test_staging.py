@@ -214,3 +214,51 @@ def test_no_target_triggered_without_an_iso(tmp_path, monkeypatch, target, path,
     assert run_all.main() == 0
     assert "Skipping" in capsys.readouterr().out
     assert not (tmp_path / "results").exists()
+
+
+def test_named_profile_honors_enabled_and_requires_own_media(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    import run_all
+    from vmtest import admin
+    monkeypatch.setenv("VMTEST_ARCH", "i386")
+    cfg = admin.defaults()
+    (tmp_path / "settings").mkdir()
+    config = tmp_path / "lab.toml"
+    config.write_text('iso="elsewhere.iso"\n[target.w2k3]\ninstalled="verified.toml"\n')
+    monkeypatch.setattr(sys, "argv", ["run_all.py", str(config), "--deployment", str(tmp_path), "--profile", "w2k3"])
+    monkeypatch.setattr(run_all, "stage", lambda *a: pytest.fail("missing media"))
+    monkeypatch.chdir(tmp_path)
+    for enabled in (False, True):
+        cfg["targets"]["w2k3"]["enabled"] = enabled
+        (tmp_path / admin.CONFIG).write_text(json.dumps(cfg))
+        assert run_all.main() == 0
+        assert ("desktop_iso" if enabled else "disabled") in capsys.readouterr().out
+
+
+def test_retry_cd_normalizes_dates_without_changing_file_data(tmp_path):
+    from datetime import datetime
+    from struct import pack_into
+    sector = 2048
+    raw = bytearray(21 * sector)
+    root = 19 * sector
+    for index, kind in [(16, 1), (17, 255)]:
+        raw[index * sector:index * sector + 6] = bytes([kind]) + b"CD001"
+    pack_into("<I", raw, 16 * sector + 158, 19)
+    pack_into("<I", raw, 16 * sector + 166, sector)
+    raw[18 * sector:18 * sector + 4] = b"MKI "
+    raw[root - 1] = 1
+    raw[root] = 34
+    raw[root + 25] = 2
+    pack_into("<I", raw, root + 2, 19)
+    pack_into("<I", raw, root + 10, sector)
+    file = tmp_path / "test.iso"
+    def pack(tick, payload):
+        raw[16 * sector + 814] = raw[18 * sector + 6] = raw[root + 21] = tick
+        raw[-1] = payload
+        file.write_bytes(raw)
+        stage.stamp_cd(file, datetime(2026, 12, 28))
+        final = file.read_bytes()
+        assert int.from_bytes(final[root-3:root], "big") == sum(final[16 * sector:17 * sector])
+        return stage.sha256(file)
+    assert pack(1, 10) == pack(2, 10) != pack(2, 11)

@@ -1,6 +1,7 @@
 """Private results viewer, with an optional signed GitHub push receiver."""
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import json
@@ -9,11 +10,13 @@ import re
 import shutil
 import tempfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 from urllib.parse import unquote
 
-from . import run_index, worker_view
+from . import admin, html_report, live, run_index, worker_view
 from .config import results_dir
 from .live import BatchProgress
 from .history import _local, outcome_changes, visible_parts
@@ -152,6 +155,23 @@ def validate_repository(name):
     return name
 
 
+def _history_version(root):
+    """Ignore progress writes until the report is published."""
+    try:
+        if not _local(root, directory=True):
+            return
+    except OSError:
+        return
+    for folder in root.glob("run-*"):
+        try:
+            if re.fullmatch(_RUN, folder.name) and _local(folder, directory=True):
+                info = (folder / "summary.json").lstat()
+                yield (folder.name, folder.lstat().st_mtime_ns, info.st_ino, info.st_size,
+                       info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+        except OSError:
+            continue
+
+
 def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None, bind="127.0.0.1"):
     if not _local(root, directory=True):
         raise ValueError("Expected a local results directory")
@@ -160,25 +180,76 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
         if not key or len(key) < 32 or not _local(queue, directory=True):
             raise ValueError("Expected a local queue and a webhook secret of at least 32 bytes")
 
+    history_lock = Lock()
+    admin_lock = Lock()
+    deployment = queue.parent if queue is not None else None
+
+    def admin_enabled():
+        return deployment is not None and (deployment / admin.AUTH).is_file()
+    # Trust only scripts from the viewer source, never code read from a report.
+    scripts = (run_index.index_script(), worker_view._SCRIPT, html_report._FILTER,
+               html_report._WORKER_LINK, live._SCRIPT, live._SCRIPT + live._REFRESH)
+    allowed_scripts = " ".join(map(html_report.script_source, scripts))
+    # Archived summary and progress scripts from release 37a12a5.
+    allowed_scripts += (" 'sha256-efC6hzZhNqCrx4tVTuQmG3JqaAF8wDQ0dCAFTiSM7Pg='"
+                        " 'sha256-0Hf77iuO+x55h80B1qPpwKBRew5M5saQWrWyM7kkqFw='")
+
+    @lru_cache(maxsize=1)
+    def history(version):
+        rows = run_index.index_runs(root, guests_only=True)
+        if deployment:
+            run_index.annotate(rows, deployment / "status", repository)
+        content = json.dumps(rows, separators=(",", ":")).encode()
+        return content, gzip.compress(content, compresslevel=3)
+
     class Viewer(BaseHTTPRequestHandler):
         def end_headers(self):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; "
+            self.send_header("X-Frame-Options", "DENY")
+            policy = html_report.script_source(admin.SCRIPT) if self.path == "/admin/" else allowed_scripts
+            self.send_header("Content-Security-Policy", f"default-src 'none'; script-src {policy}; "
                              "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; "
                              "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
             super().end_headers()
 
-        def _text(self, text, kind="text/html; charset=utf-8"):
+        def _text(self, text, kind="text/html; charset=utf-8", status=200):
             content = text.encode("utf-8")
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             self.wfile.write(content)
 
+        def _settings(self):
+            if not admin_enabled():
+                return self.send_error(404)
+            if (self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
+                    or self.headers.get_all("X-Rewind-Admin") != ["1"]
+                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+                return self.send_error(403)
+            size = self.headers.get("Content-Length", "")
+            if (self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding")
+                    or not re.fullmatch("[0-9]{1,4}", size) or int(size) > 4096):
+                return self.send_error(400)
+            try:
+                data = json.loads(self.rfile.read(int(size)))
+            except (ValueError, RecursionError):
+                return self.send_error(400)
+            if not admin_lock.acquire(blocking=False):
+                return self.send_error(429)
+            try:
+                status, payload = admin.settings(deployment, repository, data, root)
+            except (OSError, ValueError, KeyError, TypeError):
+                return self.send_error(503)
+            finally:
+                admin_lock.release()
+            return self._text(json.dumps(payload), "application/json", status)
+
         def do_POST(self):
+            if self.path == "/admin/settings":
+                return self._settings()
             if self.path != "/hooks/github" or not key or queue is None:
                 return self.send_error(405)
             if self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]:
@@ -223,10 +294,25 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                 self.send_error(403)
                 return
             path = unquote(self.path.partition("?")[0])
+            if self.path == "/admin/" and admin_enabled():
+                return self._text(admin.page())
             if path in ("/", "/index.html"):
-                return self._text(run_index.index_page(repository=repository))
+                return self._text(run_index.index_page(repository=repository, settings=admin_enabled()))
             if path == "/api/runs":
-                return self._text(json.dumps(run_index.index_runs(root, guests_only=True), separators=(",", ":")), "application/json")
+                with history_lock:
+                    plain, compressed = history(frozenset(_history_version(root)))
+                accepts = self.headers.get("Accept-Encoding", "").lower().split(",")
+                use_gzip = any(item.strip() == "gzip" for item in accepts)
+                content = compressed if use_gzip else plain
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Vary", "Accept-Encoding")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
             if path == "/api/live":
                 import time
                 active, members = set(), set()
@@ -265,7 +351,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                 if path.startswith("/workers"):
                     if queue is None:
                         return self.send_error(404)
-                    return self._text(worker_view.worker_page())
+                    return self._text(worker_view.worker_page(settings=admin_enabled()))
                 try:
                     jobs = worker_view.jobs(root, queue, repository, *match.groups())
                 except (OSError, ValueError, KeyError, TypeError):

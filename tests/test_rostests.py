@@ -1,6 +1,7 @@
 """One pytest suite per executable on the ReactOS test CD."""
 import json
 import os
+from pathlib import Path
 import re
 import time
 
@@ -9,10 +10,11 @@ import pytest
 from vmtest.drivers.capture import capture_case
 from vmtest.config import native_settings
 from vmtest.hv.pool import parallel_cases
-from vmtest.hv.rostests import Dispatch, boot_tests, case_debug, dispatch_guest
+from vmtest.hv.rostests import Dispatch, boot_tests, case_debug, dispatch_guest, golden_snapshot
 from vmtest.hv.slots import running_vms
 from vmtest.live import guest_description, worker_event, write_case_debug
 from vmtest.rostests import catalog, plan
+from vmtest.job_control import suite_id
 
 
 @pytest.fixture(scope="module")
@@ -38,6 +40,14 @@ def rostests_guest(request):
     settings = {k: v for k, v in cfg.items() if k not in ("iso", "compiler", "qemu", "qemu_img", "vboxmanage", "native_dirs")}
     settings["max_parallel"] = int(os.getenv("VMTEST_MAX_WORKERS", cfg["max_parallel"]))
     settings.update(job_id=os.getenv("VMTEST_JOB_ID"), workers=limit, external_vms=busy, iso_sha256=expected)
+    baseline = None
+    if cache := os.getenv("VMTEST_SNAPSHOT_CACHE"):
+        baseline = golden_snapshot(Path(cache), image, expected, cfg, catalog()["reactos_commit"])
+        settings.update(snapshot_policy="golden", baseline_sha256=baseline["sha256"],
+                        baseline_reused=baseline["reused"])
+        print("Golden snapshot", "reused" if baseline["reused"] else "created", baseline["sha256"], flush=True)
+    else:
+        settings["snapshot_policy"] = "worker"
     (report.directory / "workers.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"Starting {limit} ReactOS test workers ({busy} other guests, limit {cfg['max_parallel']})", flush=True)
 
@@ -45,7 +55,7 @@ def rostests_guest(request):
     machine = guest_description(cfg)
 
     def start(index):
-        return dispatch_guest(image, report.directory / f"guest-{index:02}", expected, cfg)
+        return dispatch_guest(image, report.directory / f"guest-{index:02}", expected, cfg, baseline)
 
     def execute(vm, item):
         stream, digest = vm
@@ -149,9 +159,7 @@ def case_method(exe, entry):
     return test
 
 
-# Keep the original two suite IDs so prior selections remain comparable.
-stable_ids = {"kernel32_winetest.exe": "TestKernel32Wine", "kernel32_apitest.exe": "TestKernel32API"}
 for exe, entries in catalog()["suites"].items():
-    suite = stable_ids.get(exe, "Test_" + exe.removesuffix(".exe"))
+    suite = suite_id(exe)
     methods = {"test_" + entry.removeprefix("-"): case_method(exe, entry) for entry in entries}
     globals()[suite] = type(suite, (), methods)

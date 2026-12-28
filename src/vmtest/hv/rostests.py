@@ -1,6 +1,7 @@
 """Boot one isolated ReactOS test CD. COM1 is text, COM2 is binary."""
 import hashlib
 import json
+import os
 import re
 import shutil
 import socket
@@ -15,7 +16,7 @@ from ..config import native_settings
 from ..live import case_debug, worker_event
 from ..rostests import boot_commit
 from .fat32 import create_disk, verify_disk
-from .slots import vm_slot
+from .slots import _acquire, vm_slot
 
 
 class GuestDebuggerStop(OSError):
@@ -156,21 +157,75 @@ class Dispatch:
 
 
 @contextmanager
-def dispatch_guest(image, root, expected, cfg):
+def dispatch_guest(image, root, expected, cfg, baseline=None, *, preparing=False):
     with socket.create_server(("127.0.0.1", 0), backlog=1) as server:
         server.settimeout(cfg["connect_timeout_s"])
         with boot_tests(image, root, ui_port=server.getsockname()[1],
-                        expected_sha256=expected, dispatch=True, settings=cfg) as (proc, digest):
+                        expected_sha256=expected, dispatch=True, settings=cfg,
+                        baseline=baseline, preparing=preparing) as (proc, digest):
             conn, _ = server.accept()
             with conn:
                 conn.settimeout(cfg["boot_timeout_s"])
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                with conn.makefile("rb", buffering=0) as reader:
-                    if reader.readline(16) != b"READY\n":
-                        raise ValueError("Unexpected native guest handshake")
+                if baseline is None:
+                    with conn.makefile("rb", buffering=0) as reader:
+                        if reader.readline(16) != b"READY\n":
+                            raise ValueError("Unexpected native guest handshake")
                 guest = Dispatch(root, proc, conn, cfg)
-                guest.monitor("savevm " + cfg["snapshot"])
+                if baseline is None:
+                    guest.monitor("savevm " + cfg["snapshot"])
+                else:
+                    guest.first = False  # The first case also starts with loadvm.
+                    guest.boot_debug = baseline["boot_debug"]
                 yield guest, digest
+
+
+def _digest(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def golden_snapshot(cache, image, expected, cfg, commit):
+    """Publish only a closed, restorable guest. Never run tests on the master."""
+    if _digest(image) != expected:
+        raise ValueError("Native media changed before snapshot preparation")
+    hardware = {key: cfg[key] for key in ("arch", "cpu", "cpus", "memory_mb", "vga", "accel",
+                                         "scratch_mib", "snapshot")}
+    hardware["qemu_sha256"] = _digest(shutil.which(cfg["qemu"]) or cfg["qemu"])
+    identity = dict(version=1, hardware=hardware, sha256=expected, reactos_commit=commit)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (cache / "prepare.lock").open("a+b") as lock:
+        if not _acquire(lock):
+            raise RuntimeError("Another runner is preparing this build's snapshot")
+        disk = cache / "scratch.qcow2"
+        log = cache / "snapshot-boot.log"
+        manifest = cache / "media.json"
+        try:
+            saved = json.loads(manifest.read_bytes())
+            if (saved["identity"] == identity and saved["disk_filesystem"] == "FAT32"
+                    and saved["disk_sha256"] == _digest(disk) and saved["boot_sha256"] == _digest(log)):
+                return dict(directory=cache, sha256=saved["disk_sha256"], boot_debug=log.read_bytes(), reused=True)
+        except (KeyError, ValueError, OSError, TypeError):
+            pass
+        job = os.getenv("VMTEST_JOB_ID") or "local"
+        if job != "local" and not re.fullmatch("[a-f0-9]{64}", job):
+            raise ValueError("Invalid snapshot job ID")
+        with TemporaryDirectory(dir=cache, prefix=f"prepare-{job}-") as tmp:
+            root = Path(tmp) / "master"
+            with dispatch_guest(image, root, expected, cfg, preparing=True) as (guest, _):
+                guest.monitor("loadvm " + cfg["snapshot"])
+                boot = guest.boot_debug
+            media = json.loads((root / "media.json").read_bytes())
+            if media.get("reactos_commit", commit) != commit or media["disk_filesystem"] != "FAT32":
+                raise ValueError("Unexpected native snapshot revision or filesystem")
+            (root / log.name).write_bytes(boot)
+            checksum = _digest(root / disk.name)
+            media.update(identity=identity, reactos_commit=commit, disk_sha256=checksum,
+                         boot_sha256=hashlib.sha256(boot).hexdigest())
+            (root / manifest.name).write_text(json.dumps(media, indent=2), encoding="utf8")
+            for dest in (disk, log, manifest):
+                (root / dest.name).replace(dest)
+            return dict(directory=cache, sha256=checksum, boot_debug=boot, reused=False)
 
 
 def copy_baseline(config, directory, identity):
@@ -179,19 +234,19 @@ def copy_baseline(config, directory, identity):
     recorded = json.loads((source / "media.json").read_text(encoding="utf-8"))
     for key in ("sha256", "target", "base_sha256", "backing", "snapshot", "hardware", "scratch_mib"):
         if recorded.get(key) != identity.get(key):
-            raise ValueError(f"Desktop baseline identity differs: {key}")
+            raise ValueError(f"Snapshot identity differs: {key}")
     path = directory / "scratch.qcow2"
     with (source / path.name).open("rb") as src, path.open("xb") as dst:
         shutil.copyfileobj(src, dst, 1024 * 1024)
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != config["sha256"].lower():
-            raise ValueError("Desktop snapshot digest mismatch")
+            raise ValueError("Snapshot digest mismatch")
     return recorded.get("reactos_commit")
 
 
 @contextmanager
 def boot_tests(iso, directory, *, ui_port=None, expected_sha256=None, dispatch=False, settings=None,
-               installed=None, snapshot=False, baseline=None):
+               installed=None, snapshot=False, baseline=None, preparing=False):
     cfg = settings or native_settings()
     iso = Path(iso).resolve(strict=True)
     if iso.suffix.lower() != ".iso" or not iso.is_file():
@@ -214,12 +269,15 @@ def boot_tests(iso, directory, *, ui_port=None, expected_sha256=None, dispatch=F
         args = ["create", "-f", "qcow2", "-F", fmt, "-b", str(base)]
     image_tool = cfg["qemu_img"] or str(qemu.with_name("qemu-img" + qemu.suffix))
     directory.mkdir()
-    if dispatch:
+    if dispatch and not preparing:
         worker_event(directory, "worker_start")
     com2 = f"tcp:127.0.0.1:{ui_port}" if ui_port else "file:frames.bin"
     ports = ["-serial", "file:boot.log", "-serial", com2]
     if dispatch:
-        ports[2:] = ["-chardev", f"socket,id=tests,host=127.0.0.1,port={ui_port},logfile=frames.bin",
+        if baseline is not None:
+            (directory / "boot.log").write_bytes(baseline["boot_debug"])
+            ports[:2] = ["-chardev", "file,id=debug,path=boot.log,append=on", "-serial", "chardev:debug"]
+        ports[-2:] = ["-chardev", f"socket,id=tests,host=127.0.0.1,port={ui_port},logfile=frames.bin",
                      "-serial", "chardev:tests"]
     if installed and installed.get("com2_only"):
         ports = ["-chardev", f"socket,id=tests,host=127.0.0.1,port={ui_port}",
@@ -243,8 +301,8 @@ def boot_tests(iso, directory, *, ui_port=None, expected_sha256=None, dispatch=F
     if snapshot:
         identity.update(snapshot=cfg["snapshot"], hardware=cmd[0:cmd.index("-drive")] + [bool(installed and installed.get("com2_only"))])
     if baseline is not None:
-        if not snapshot or not ui_port or dispatch:
-            raise ValueError("Only desktop snapshot sessions may reuse a baseline")
+        if not ui_port or not (dispatch or snapshot):
+            raise ValueError("Expected a snapshot session")
         identity["reactos_commit"] = copy_baseline(baseline, directory, identity)
         identity["baseline_sha256"] = baseline["sha256"]
         cmd.append("-S")

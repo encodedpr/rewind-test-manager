@@ -11,6 +11,7 @@ deploy/compose.yaml
 deploy/reactos-push.service.in
 deploy/reactos-push.timer
 deploy/reactos.conf.in
+deploy/source-files.txt
 guest/applications.c
 guest/clipboard.c
 guest/core_connectex.c
@@ -42,6 +43,7 @@ scripts/run_isolated.py
 scripts/run_skynet.py
 scripts/watch.py
 src/vmtest/__init__.py
+src/vmtest/admin.py
 src/vmtest/applications/__init__.py
 src/vmtest/applications/apps_a.py
 src/vmtest/applications/apps_b.py
@@ -65,6 +67,7 @@ src/vmtest/drivers/router_tcp.py
 src/vmtest/drivers/screen.py
 src/vmtest/drivers/setup.py
 src/vmtest/history.py
+src/vmtest/job_control.py
 src/vmtest/html_report.py
 src/vmtest/hv/__init__.py
 src/vmtest/hv/ahk.py
@@ -89,6 +92,7 @@ targets-router.example.toml
 targets.example.toml
 tests/conftest.py
 tests/rostests/README.md
+tests/test_admin.py
 tests/test_ahk.py
 tests/test_applications.py
 tests/test_apps_a.py
@@ -106,6 +110,7 @@ tests/test_history.py
 tests/test_host.py
 tests/test_install_wizard.py
 tests/test_isolated.py
+tests/test_job_control.py
 tests/test_live.py
 tests/test_livedcd_wizard.py
 tests/test_merge_runs.py

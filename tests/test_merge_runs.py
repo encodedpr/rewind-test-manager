@@ -62,7 +62,7 @@ test_second.application_case = "ReactOS/Paint", "1.SaveScreenShot"
     assert invoke(out, first, second).returncode != 0
 
 
-def test_batch_history_groups_by_os_build_and_snapshot(tmp_path):
+def test_batch_history_groups_by_os_build_and_snapshot(tmp_path, monkeypatch):
     from vmtest.run_index import index_runs
     first, data = report(tmp_path, "\n".join(f"def test_case_{i}(): pass" for i in range(7)))
     for i, row in enumerate(data["cases"]):
@@ -81,6 +81,13 @@ def test_batch_history_groups_by_os_build_and_snapshot(tmp_path):
     out = first.parent / "run-global-grouped"
     result = invoke(out, first)
     assert result.returncode == 0, result.stderr
+    read = Path.read_text
+
+    def read_once(path, *args, **kwargs):
+        assert path != first / "summary.json", "Already included in the merged report"
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_once)
     history = index_runs(out.parent)
     assert sorted(len(r["cases"]) for r in history) == [1, 1, 1, 2, 2]
     assert len({r["id"] for r in history}) == 5

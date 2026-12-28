@@ -292,7 +292,8 @@ def run_key(row):
     snapshot = row.get("snapshot_id")
     config = ()
     if kind == "native":
-        snapshot = row.get("iso_sha256")
+        if not re.fullmatch("[a-f0-9]{64}", snapshot or ""):
+            snapshot = row.get("iso_sha256")
         config = tuple(sorted((k, v) for k, v in row.get("runner", {}).items() if k != "worker"))
         config += (row.get("disk_filesystem"), row.get("scratch_mib"))
     if not snapshot and kind != "host":
@@ -391,7 +392,7 @@ def write_reports(directory, data):
                            scratch_mib=disk.get("scratch_mib"), snapshot_id=disk.get("baseline_sha256"))
                 if row.get("native_selected"):
                     row["snapshot_kind"] = "native"
-                    row["snapshot_id"] = f"{directory.name}/{guest.name}/{disk.get('snapshot', 'boot')}"
+                    row["snapshot_id"] = disk.get("baseline_sha256") or f"{directory.name}/{guest.name}/{disk.get('snapshot', 'boot')}"
                 else:
                     row["snapshot_kind"] = "installed" if disk.get("base_sha256") else "LiveCD"
         for key, filename in (("list_stdout", "list/stdout.log"), ("list_stderr", "list/stderr.log"),

@@ -1,7 +1,7 @@
 # Isolated ReactOS builder
 
-Keep this directory beside the worker's bare `reactos.git` and trusted `ci/`
-harness. On a disk-backed Linux host, build the tool image from stdin so the
+Run these commands from the deployment's `build/` directory using the
+[linked recipes](../README.md#layout). On a disk-backed Linux host, build the tool image from stdin so the
 checkout, job files and any reports stay outside the Docker build context.
 
 ```sh

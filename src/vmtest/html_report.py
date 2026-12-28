@@ -1,5 +1,7 @@
 """Offline test reports. All guest text is escaped before display."""
 
+import base64
+import hashlib
 from collections import Counter, defaultdict
 from html import escape
 from math import isfinite
@@ -325,12 +327,17 @@ def _status(status):
     return f'<span class="status {_tone(status)}">{_e(status.replace("_", " ").capitalize())}</span>'
 
 
+def script_source(script):
+    digest = hashlib.sha256(script.encode("utf8")).digest()
+    return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+
+
 def _page(data, title, links, content, script="", style="", *, api=False):
     date = data["started_utc"][:19].replace("T", " ") + " UTC"
     connect = "connect-src 'self'; " if api else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; {connect}style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' file:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; {connect}style-src 'unsafe-inline'; script-src {script_source(script)}; img-src 'self' file:; base-uri 'none'; form-action 'none'">
 <title>{_e(title)} · {PRODUCT}</title><style>{_STYLE}{style}</style></head>
 <body><header>{WORDMARK}<time>{_e(date)}</time><nav>{links}</nav></header>
 <main>{content}</main><footer>{_e(data['run_id'])}</footer>
@@ -767,6 +774,9 @@ def _log_preview(path, offsets):
     return note + more, marked
 
 
+_WORKER_LINK = "if(['http:','https:'].includes(location.protocol))document.getElementById('worker').hidden=false;"
+
+
 def _case(directory, data, rows, index):
     row = rows[index]
     name = case_name(row)
@@ -784,7 +794,7 @@ def _case(directory, data, rows, index):
             and isinstance(worker, str) and re.fullmatch("guest-[0-9]{2}", worker)
             and type(number) is int and number > 0):
         links += f'<a hidden id="worker" href="/workers/{job}/{worker}/{number}">Worker console</a>'
-        script = "if(['http:','https:'].includes(location.protocol))document.getElementById('worker').hidden=false;"
+        script = _WORKER_LINK
     content = f"""<div class="details">{_status(row['outcome'])}<b>{_e(_target(row['target']))}</b>
     {_e(row.get("test_kind", ""))} {_path(row['module'], row['suite'], page)}<span>Time taken {_duration(case_seconds(row))}</span></div>
     <h1><code>{_e(name)}</code></h1>"""

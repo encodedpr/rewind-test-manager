@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .history import _local, has_results, summaries, visible_parts
-from .html_report import _page, case_name, case_seconds, check_rate, guest_summary, report_group, run_label
+from .html_report import _page, case_name, case_seconds, check_rate, guest_summary, report_group, _target
 from .runners import runner_info, runner_label
 
 _MARKER = "<!-- ros-vm-tests run index -->\n"
@@ -19,6 +19,18 @@ def _seconds(value):
     if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         raise ValueError("Invalid duration")
     return round(value, 6)
+
+
+def _metadata(folder, name):
+    try:
+        path = folder / name
+        if _local(folder, directory=True) and _local(path):
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
 def _record(folder, data):
@@ -63,14 +75,30 @@ def _record(folder, data):
             if native.get("category") == "earlier_failure":
                 rows[-1]["earlierFailure"] = True
     commits = data.get("reactos_commits", [])
-    return dict(id=folder.name, start=started.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+    jobs = {r["job_id"] for r in data["cases"] if isinstance(r.get("job_id"), str)}
+    # An early startup error has no guest banner. Only attribute the staged build
+    # when the worker independently recorded the same CD.
+    staged = False
+    if not commits and re.fullmatch("run-global-isolated-[a-zA-Z0-9_-]+", folder.name):
+        sources = {r.get("source_run") for r in data["cases"]}
+        if len(sources) == 1 and re.fullmatch("run-[a-zA-Z0-9_-]+", source := sources.pop() or ""):
+            build = _metadata(folder.parent / folder.name.removeprefix("run-global-"), "stage.json")
+            vm = _metadata(folder.parent / source, "workers.json")
+            digest = build.get("iso_sha256", "")
+            if (re.fullmatch("[a-f0-9]{64}", digest) and digest == vm.get("iso_sha256")
+                    and re.fullmatch("[a-f0-9]{40}", build.get("reactos_commit", ""))):
+                staged = True
+                commits = [build["reactos_commit"]]
+                if isinstance(vm.get("job_id"), str):
+                    jobs.add(vm["job_id"])
+    return dict(id=folder.name, staged=staged, job=next(iter(jobs)) if len(jobs) == 1 else None, start=started.astimezone(timezone.utc).isoformat(timespec="microseconds"),
                 status=data["status"], time=_seconds(data["duration_s"]), cases=rows, rate=check_rate(data.get("assertions")),
                 revision=", ".join(c for c in commits if re.fullmatch("[0-9a-f]{40}", c)))
 
 
 def _runs(root, guests_only):
     records, members = [], set()
-    for folder, data in summaries(root):
+    for folder, data in summaries(root, members=members):
         try:
             if data.get("runs"):
                 parts = []
@@ -82,7 +110,7 @@ def _runs(root, guests_only):
                         raise ValueError("Invalid batch page")
                     item = _record(folder, dict(part, cases=rows))
                     item.update(id=f"{folder.name}-part-{n:03d}", folder=folder.name, page=page,
-                                snapshot=run_label(part))
+                                snapshot=_target(part["target"]))
                     parts.append(item)
                 members.update(data["sessions"])
                 records.extend(parts)
@@ -105,25 +133,46 @@ def index_runs(root: Path, *, guests_only=False):
     return sorted(_runs(root, guests_only), key=lambda r: (r["start"], r["id"]), reverse=True)
 
 
-def index_page(runs=None, *, repository=None):
-    meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Local run history" if runs is not None else "ReactOS test results")
+def annotate(rows, status, repository):
+    """Join compact, private worker metadata once per history refresh."""
+    subjects = _metadata(status, "subjects.json")
+    for run in rows:
+        sha = run["revision"]
+        if re.fullmatch("[a-f0-9]{40}", sha):
+            run["commit_url"] = f"https://github.com/{repository}/commit/{sha}"
+            if isinstance(subjects.get(sha), str):
+                run["subject"] = subjects[sha][:240]
+        job = run.get("job")
+        if job and re.fullmatch("[a-f0-9]{64}", job):
+            profile = _metadata(status, job + ".profile.json").get("profile")
+            if isinstance(profile, str) and re.fullmatch("[a-z][a-z0-9_-]{0,23}", profile):
+                run["profile"] = profile
+
+
+def index_script(runs=None):
     if runs is None:
         source = """document.getElementById('message').textContent='Loading test runs…';
         const response=await fetch('/api/runs',{cache:'no-store'});
         if(!response.ok)throw Error('Run history unavailable');
         const runs=await response.json();
-        const jobs=await (await fetch('/api/jobs',{cache:'no-store'})).json();"""
+        const pollJobs=true;"""
     else:
-        source = "const jobs=null; const runs=" + json.dumps(runs, separators=(",", ":")).replace("<", r"\u003c") + ";"
-    script = "(async()=>{\n" + source + "\n" + _SCRIPT + """})().catch(error=>{
+        source = "const pollJobs=false; const runs=" + json.dumps(runs, separators=(",", ":")).replace("<", r"\u003c") + ";"
+    return "(async()=>{\n" + source + "\n" + _SCRIPT + """})().catch(error=>{
       document.getElementById('message').textContent='Could not load the run history. Refresh to retry.';
       console.error(error);
     });"""
+
+
+def index_page(runs=None, *, repository=None, settings=False):
+    meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Local run history" if runs is not None else "ReactOS test results")
     body = _BODY.replace("{repository}", escape(repository or ""))
     links = '<a href="index.html">All runs</a>'
     if repository:
         links += '<a href="/workers">Workers</a>'
-    return _page(meta, "Test runs", links, body, script, _CSS, api=runs is None)
+    if settings:
+        links += '<a href="/admin/">Settings</a>'
+    return _page(meta, "Test runs", links, body, index_script(runs), _CSS, api=runs is None)
 
 
 def write_index(root: Path):
@@ -138,7 +187,10 @@ def write_index(root: Path):
             generated = previous.read(len(_MARKER)) == _MARKER.encode()
         if not generated:
             raise FileExistsError(f"Refusing to replace a different index: {path}")
-    page = index_page(index_runs(root))
+    from .source_links import local_revisions
+    rows = index_runs(root)
+    local_revisions(rows)
+    page = index_page(rows)
     with tempfile.TemporaryDirectory(dir=root, prefix=".index-") as tmp:
         draft = Path(tmp) / "index.html"
         draft.write_text(_MARKER + page, encoding="utf-8", newline="")
@@ -160,7 +212,13 @@ select:disabled{background:var(--wash);color:var(--muted);opacity:1;cursor:defau
 #active-runs a{display:block;margin:6px 0;color:#18567e}
 #jobs small,.listing small{color:#545c55}
 .listing td.runner{max-width:260px;white-space:normal;min-width:145px;overflow-wrap:anywhere}
-@media(min-width:981px){#list td.runner{width:26%}}
+#list td.runner{min-width:100px;width:14%}
+#list td:first-child{white-space:normal;min-width:188px;max-width:320px}
+#list .revision{font:13px var(--mono)}
+#list .subject{display:block;line-height:1.35;overflow-wrap:anywhere}
+#list .module-list{margin:0;padding:0;border:0}
+#list .module-list summary{padding:0;font-weight:500}
+#list .module-list small{display:flex;justify-content:space-between;gap:12px;font-variant-numeric:tabular-nums}
 .listing .checks{max-width:230px;white-space:normal;overflow-wrap:anywhere}
 details summary{cursor:pointer;color:#18567e}
 @media(min-width:851px) and (max-width:1100px){.index-filters{grid-template-columns:repeat(3,minmax(0,1fr))}}
@@ -202,13 +260,10 @@ button:disabled{opacity:.5;cursor:default}
  #list .name{grid-area:1/1;margin:0}
  #list .num{grid-area:1/2}
  #list td:last-child{grid-area:1/3}
- #list td:first-child{grid-area:2/1/3/-1}
+ #list td:first-child{grid-area:2/1/3/-1;max-width:none}
  #list td:nth-child(4){grid-area:3/1/4/-1;margin:4px 0}
- #list td.runner{grid-area:4/1/5/-1;max-width:none;color:var(--muted);font-size:13px}
+ #list td.runner{grid-area:4/1/5/-1;width:auto;max-width:none;color:var(--muted);font-size:13px}
  #list td>a+small,#list .runner>small,#list .checks{display:inline;margin-left:10px}
- #list .runner details{display:inline-block;vertical-align:top;margin:0 0 0 10px;border:none}
- #list .runner details[open]{display:block;margin:4px 0 0}
- #list .runner summary{padding:0}
  #list button{min-height:32px}
  #diff td:nth-child(4):before{content:"Baseline · "}
  #diff td:nth-child(5):before{content:"Compared · "}
@@ -230,7 +285,7 @@ _BODY = """
 <label>Through (UTC)<input type="datetime-local" id="to"></label>
 <button id="reset">Reset filters</button>
 <label>OS<select id="target"></select></label>
-<label>VM settings<select id="runner"></select></label>
+<label>Profile<select id="runner"></select></label>
 <label>Module<select id="module"></select></label>
 <label>Suite<select id="suite"></select></label>
 <label>Test<select id="test"></select></label>
@@ -246,7 +301,7 @@ _BODY = """
 <h2>Run history</h2>
 <p class="compare">Newest first, in UTC. Counts reflect the filters. Open a date for the full report.</p>
 <div class="listing"><table aria-label="Run history">
-<thead><tr><th>Started (UTC)</th><th>OS / VM settings</th><th>Module</th><th>Results</th><th>Time taken</th><th>Compare</th></tr></thead>
+<thead><tr><th>Started (UTC) / Commit</th><th>OS / Profile</th><th>Modules</th><th>Results</th><th>Time taken</th><th>Compare</th></tr></thead>
 <tbody id="list"></tbody></table></div>
 </section>
 <section id="comparison" hidden>
@@ -265,10 +320,12 @@ _SCRIPT = r"""
 const $=id=>document.getElementById(id);
 
 const byId=new Map(runs.map(run=>[run.id,run]));
+for(const run of runs)for(const c of run.cases)c.profile=run.profile||c.runner||'Unspecified';
 const fmt=t=>t==null?'—':t>=1?t.toFixed(2)+' s':(1000*t).toFixed(1)+' ms';
 const started=r=>r.start.slice(0,19).replace('T',' ');
 const unique=items=>[...new Set(items)];
-const targets=rows=>unique(rows.map(c=>c.target)).join(', ')||'—';
+const osName=id=>({'reactos':'ReactOS','reactos-amd64':'ReactOS AMD64','ws2003':'Server 2003','unselected':'No target selected'})[id]||id;
+const targets=rows=>unique(rows.map(c=>osName(c.target))).join(', ')||'—';
 const moduleName=m=>m==='tests/test_ahk.py'?'Applications':m.split('/').pop().replace(/\.py$/,'').replace(/^test_/,'');
 const matchId=c=>JSON.stringify([c.target,c.node]);
 function label(r){
@@ -281,7 +338,7 @@ function matchesRun(run,commit,from,to){
          (!from||minute>=from)&&(!to||minute<=to);
 }
 function search(run,c,q){
-  return !q||[run.id,started(run),run.start,run.revision,run.snapshot,c.node,c.suite,c.name,c.config,c.worker].some(s=>
+  return !q||[run.id,started(run),run.start,run.revision,run.subject,run.snapshot,run.profile,c.node,c.suite,c.name,c.config,c.worker].some(s=>
     s&&s.toLowerCase().includes(q.toLowerCase()))||
     c.suite?.toLowerCase().replaceAll('-','').includes(q.toLowerCase());
 }
@@ -338,8 +395,8 @@ function scope(p){
     if(v)rows=rows.filter(c=>key(c)===v);
     return v;
   }
-  pick('target',c=>c.target,c=>c.target==='unselected'?'No target selected':c.target,'All operating systems');
-  pick('runner',c=>c.config,c=>c.config,'All VM settings');
+  pick('target',c=>c.target,c=>osName(c.target),'All operating systems');
+  pick('runner',c=>c.profile,c=>c.profile,'All profiles');
   const source=p.get('module');
   if(source&&source.startsWith('tests/')){
     const old=rows.find(c=>c.node.startsWith(source+'::'));
@@ -364,22 +421,36 @@ function renderList(visible){
     const folder=run.folder||run.id;
     const first=cell(tr,link(folder+'/'+(run.page||'summary.html'),started(run)));
     const rev=run.revision.split(', ').map(s=>s.slice(0,12)).join(', ');
-    const meta=element('small',folder.slice(-8)+(rev?' · '+rev:''));
-    meta.title=run.revision; first.append(meta);
-    const target=cell(tr,run.snapshot||targets(rows),'runner');
-    const workers=unique(rows.map(c=>c.worker).filter(Boolean));
-    if(workers.length)target.append(' · '+workers.length+(workers.length===1?' worker':' workers'));
-    const configs=unique(rows.map(c=>c.config));
-    if(configs.length===1)target.append(element('small',configs[0]));
-    if(configs.length>1){
-      const details=element('details','');
-      details.append(element('summary',configs.length+' configurations'));
-      for(const config of configs)details.append(element('small',config));
-      target.append(details);
+    first.firstChild.title=run.id;
+    if(rev){
+      const meta=element('small','','revision');
+      if(run.staged)meta.append('Staged · ');
+      meta.append(run.commit_url?link(run.commit_url,rev):rev);
+      meta.title=run.revision; first.append(meta);
+      if(run.subject){
+        const text=element('small',run.subject.length>68?run.subject.slice(0,67)+'…':run.subject,'subject');
+        text.title=run.subject; first.append(text);
+      }
     }
-    const modules=unique(rows.map(c=>c.module));
-    const title=modules.length===1?moduleName(modules[0]):modules.length+' modules';
-    const info=cell(tr,title,'name');
+    const target=cell(tr,run.snapshot||targets(rows),'runner');
+    if(run.profile&&run.profile.toLowerCase()!==target.textContent.toLowerCase())
+      target.append(element('small',run.profile));
+    const modules=new Map();
+    for(const c of rows)modules.set(c.module,(modules.get(c.module)||0)+1);
+    const info=cell(tr,'','name');
+    const details=element('details','','module-list');
+    if(modules.size>1){
+      details.append(element('summary',modules.size+' modules'));
+      info.append(details);
+    }
+    for(const [m,count] of modules){
+      const a=link(folder+'/'+(run.page||'summary.html')+'#module='+encodeURIComponent(m),moduleName(m));
+      if(modules.size===1)info.append(a);
+      else{
+        const line=element('small','');
+        line.append(a,count.toLocaleString());details.append(line);
+      }
+    }
     const single=rows.length===1?rows[0]:null;
     if(single){
       const test=element('small','');
@@ -425,7 +496,7 @@ function renderDiff(a,b,match){
       if(row){
         td.classList.add('runner');
         if(row.rate)td.append(element('small',checksLabel(row,row.rate),'checks'));
-        td.append(element('small',[row.outcome==='not_run'?'':fmt(row.time),row.worker,row.config].filter(Boolean).join(' · ')));
+        td.append(element('small',[row.outcome==='not_run'?'':fmt(row.time),run.profile].filter(Boolean).join(' · ')));
       }
     }
     const measured=old&&now&&old.time!=null&&now.time!=null;
@@ -530,15 +601,14 @@ function activity(items){
     }
   }
 }
-if(jobs){
-  activity(jobs);
-  let current=jobs;
+if(pollJobs){
+  let current=null;
   async function refresh(){
     try{
       const res=await fetch('/api/jobs',{cache:'no-store'});
       if(!res.ok)throw Error();
       const next=await res.json();
-      if(next.some(j=>j.ended&&!current.some(old=>old.id===j.id&&old.ended))){
+      if(current && next.some(j=>j.ended&&!current.some(old=>old.id===j.id&&old.ended))){
         const complete=await fetch('/api/runs',{cache:'no-store'});
         if(!complete.ok)throw Error();
         runs.splice(0,runs.length,...await complete.json());
@@ -549,7 +619,7 @@ if(jobs){
     }catch{$('activity').textContent='Live status unavailable. Retrying…'}
     setTimeout(refresh,document.hidden?20000:4000);
   }
-  setTimeout(refresh,4000);
+  refresh();
 }
 draw();
 """

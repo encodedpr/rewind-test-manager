@@ -19,3 +19,6 @@ services:
       - "${VMTEST_KEY_FILE:?Set an absolute secret file path}:/run/github-key:ro"
       - ../../queue:/queue
       - ../../status:/status:ro
+      - ../../logs:/logs:ro
+      - ../../web/auth:/web/auth:ro
+      - ../../settings:/settings

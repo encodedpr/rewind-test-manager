@@ -614,3 +614,53 @@ def test_amd64_pointer_table_keeps_high_address_bits():
     assert linked_tests(data, "amd64") == ["hello"]
     with pytest.raises(ValueError, match="architecture"):
         linked_tests(data, "i386")
+
+
+def test_one_golden_boot_across_workers_and_retry(tmp_path, monkeypatch):
+    import hashlib
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from vmtest.hv import rostests as hv
+    image = tmp_path / "test.iso"
+    image.write_bytes(b"media")
+    expected = hashlib.sha256(image.read_bytes()).hexdigest()
+    cache = tmp_path / "golden"
+    cfg = hv.native_settings()
+    cfg["qemu"] = str(tmp_path / "qemu")
+    (tmp_path / "qemu").write_bytes(b"qemu")
+    boots = []
+
+    @contextmanager
+    def prepare(image, root, digest, settings, *, preparing):
+        assert preparing
+        root.mkdir()
+        boots.append(root)
+        (root / "scratch.qcow2").write_bytes(b"ready")
+        (root / "media.json").write_text(json.dumps(dict(sha256=digest, snapshot=settings["snapshot"],
+            scratch_mib=settings["scratch_mib"], disk_filesystem="FAT32")))
+        yield SimpleNamespace(boot_debug=b"original boot", monitor=lambda cmd: None), digest
+
+    monkeypatch.setattr(hv, "dispatch_guest", prepare)
+    def get():
+        return hv.golden_snapshot(cache, image, expected, cfg, "a"*40)
+    base = get()
+    for n in range(3):
+        worker = tmp_path / str(n)
+        worker.mkdir()
+        hv.copy_baseline(base, worker, dict(sha256=expected, snapshot=cfg["snapshot"], scratch_mib=cfg["scratch_mib"]))
+        disk = worker / "scratch.qcow2"
+        assert disk.read_bytes() == b"ready"
+        disk.write_bytes(b"changed")
+    cfg["max_parallel"] += 1
+    assert get()["sha256"] == base["sha256"] and len(boots) == 1
+    (base["directory"] / "scratch.qcow2").write_bytes(b"bad")
+    get()
+    assert len(boots) == 2
+    cfg["memory_mb"] += 128
+    get()
+    (tmp_path / "qemu").write_bytes(b"updated")
+    get()
+    assert len(boots) == 4
+    image.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        get()

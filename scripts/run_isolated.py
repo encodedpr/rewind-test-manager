@@ -14,6 +14,7 @@ from run_all import finish, global_progress, pytest_run, read
 from pack_rostests import sha256
 from vmtest.config import REPO_ROOT, native_settings
 from vmtest.rostests import catalog, plan, visible_cases
+from vmtest.job_control import selected_nodes
 
 
 def verify(image, settings):
@@ -56,7 +57,10 @@ def failed_nodes(report, commit, arch):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
-    parser.add_argument("--failed-from", type=Path, help="Retry only native failures from this summary.json")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--failed-from", type=Path, help="Retry only native failures from this summary.json")
+    selection.add_argument("--selection", type=Path, help="JSON array of exact native pytest node IDs")
+    parser.add_argument("--snapshot-cache", type=Path, help="Private directory for this target and build")
     parser.add_argument("--revision", help="Require this exact ReactOS commit")
     parser.add_argument("--catalog", type=Path, default=os.getenv("VMTEST_ROSTESTS_CATALOG"),
                         help="Default: VMTEST_ROSTESTS_CATALOG or adjacent catalog.json")
@@ -91,10 +95,15 @@ def main(argv=None):
         parser.error(f"Both {emulator} and qemu-img must be on PATH")
     if args.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         parser.error("KVM was requested but /dev/kvm is unavailable")
+    cache = args.snapshot_cache.resolve() if args.snapshot_cache else None
+    if cache:
+        check_disk(cache)
     os.chdir(REPO_ROOT)
     work = Path(tempfile.mkdtemp(prefix="isolated-", dir=results))
     settings = work / "native.toml"
-    settings.write_text(f"""[rostests]
+    job_profile = os.getenv("VMTEST_JOB_PROFILE")
+    profile = Path(job_profile).read_text(encoding="ascii") if job_profile else "[rostests]"
+    settings.write_text(f"""{profile}
 arch = "{arch}"
 native_dirs = []
 max_parallel = {args.workers}
@@ -119,21 +128,28 @@ screenshot_on_failure = false
         raise ValueError("CD revision does not match the requested push")
     state.update(coverage="incomplete", unavailable=["private desktops", "installer VMs", "router lab"],
                  accel=args.accel, max_workers=maximum, workers=args.workers, catalog_sha256=sha256(registry))
+    state["snapshot_policy"] = "golden" if cache else "worker"
     nodes = ["tests/test_rostests.py"]
     if previous:
         nodes = failed_nodes(previous, state["reactos_commit"], arch)
         state.update(failed_from=previous.parent.name, selected_cases=len(nodes))
+    elif args.selection:
+        nodes = selected_nodes(read(args.selection), visible_cases())
+        state.update(selected_cases=len(nodes))
     (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
     print("Batch:", work, json.dumps(state), flush=True)
     if args.preflight:
         return 0
     with global_progress(work) as output:
+        if job:
+            (tmp / "batch").write_text(output.name, encoding="ascii")
         native = pytest_run(work, "native", nodes, VMTEST_ROSTESTS_ISO=str(image),
-                            VMTEST_JOB_ID=job or "", VMTEST_MAX_WORKERS=str(maximum))
+                            VMTEST_JOB_ID=job or "", VMTEST_MAX_WORKERS=str(maximum),
+                            VMTEST_SNAPSHOT_CACHE=str(cache) if cache else "")
         os.environ.pop("VMTEST_ROSTESTS_CATALOG")
         os.environ.pop("VMTEST_ROSTESTS_CONFIG")
         runs = [native]
-        if not previous:
+        if not previous and not args.selection:
             runs.append(pytest_run(work, "host", ["tests", "--ignore=tests/test_rostests.py"]))
         code = finish(output, runs)
         if job:

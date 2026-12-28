@@ -4,13 +4,16 @@ Use a dedicated Linux account with Docker access, Git, systemd user services, Py
 
 ## Layout
 
-Choose an absolute disk-backed deployment directory and export it as `VMTEST_ROOT`. Use a fresh source-only copy of the harness at `$VMTEST_ROOT/ci`. Copy `ci/deploy/build` to `$VMTEST_ROOT/build` and follow the [builder instructions](build/README.md). The worker expects a bare object database named `reactos.git` in the deployment directory and fetches the signed push revision from the configured GitHub repository.
+Choose an absolute disk-backed deployment directory and export it as `VMTEST_ROOT`. Install the files listed in `deploy/source-files.txt` from one reviewed checkout into `$VMTEST_ROOT/ci`. Keep the build recipes there and link them from `build/`, which also holds private jobs and logs. Follow the [builder instructions](build/README.md). The worker expects a bare object database named `reactos.git` in the deployment directory and fetches the signed push revision from the configured GitHub repository.
 
 From the deployment directory, create the private directories before launching Compose.
 
 ```sh
 umask 077
-mkdir -p ci/results queue status tmp logs
+mkdir -p ci/results queue status tmp logs build settings web/auth
+for file in build.sh check.sh Dockerfile gcc12.cmake README.md; do
+    ln -s "../ci/deploy/build/$file" "build/$file"
+done
 git init --bare reactos.git
 export VMTEST_UID="$(id -u)" VMTEST_GID="$(id -g)"
 export VMTEST_PORT="${VMTEST_PORT:-8765}"
@@ -23,6 +26,9 @@ set -eu
 test ! -e status/active
 (cd "$SOURCE" && xargs -d '\n' sha256sum -- < deploy/source-files.txt) > status/installed.sha256.new
 (cd ci && sha256sum --quiet -c ../status/installed.sha256.new)
+for file in build.sh check.sh Dockerfile gcc12.cmake README.md; do
+    test "build/$file" -ef "ci/deploy/build/$file"
+done
 mv status/installed.sha256.new status/installed.sha256
 ```
 
@@ -57,10 +63,55 @@ curl -fsS "http://127.0.0.1:$VMTEST_PORT/api/jobs"
 
 Install the rendered service and `ci/deploy/reactos-push.timer` as user units. Run `systemctl --user daemon-reload` and `systemctl --user enable --now reactos-push.timer`. Install the rendered site in nginx, check its configuration, then reload. Verify that anonymous HTTPS requests return 401 and authenticated requests can reach the dashboard.
 
+The nginx template uses separate per-IP request limits for the dashboard and webhook. Keep the zone declarations at HTTP scope. The viewer allows only the bundled scripts and known archived report scripts through its Content Security Policy. When changing report scripts, check saved pages against the new policy.
+
 Register a JSON push webhook at `https://<domain>/hooks/github` with TLS verification enabled and the trimmed webhook secret. Only this POST endpoint bypasses the dashboard login. The viewer verifies the GitHub SHA-256 signature and the configured repository. A successful ping returns 204. Branch pushes return 202 when queued. Tags, deletions and repeated deliveries are ignored.
 
 The single worker saves one receipt in `queue/` per signed payload digest. Stage and log files use the same digest in `status/` and `logs/`. Verify that no job is running before moving a stale status marker aside for a retry. The worker validates the packed revision and image digest. It runs the visible native tests and host checks with container networking disabled and no guest NICs. Review skipped cases and each batch's `stage.json` for unavailable private desktop, installer and router tests. No results are sent to GitHub.
 
+
+## Settings
+
+From the deployment root with the worker's environment, run `PYTHONPATH=ci/src python3 -B -m vmtest.admin` to set or rotate the separate password. Use a private terminal. The first setup seeds `settings/worker.json` from the service limits and `ci/rostests.toml`. Rotation preserves settings. Keep the verifier in `web/auth/admin.hash` outside source control and read-only in the viewer. Run the worker timer to publish its non-secret profile to `status/runtime.json`.
+
+Open **Settings** from Test runs or Workers over HTTPS. Enter the password to inspect settings and logs, then enter it again to save. Lock closes the editor. Existing flat settings are read as profiles and converted on the next save.
+
+- **VM targets** supports eight named profiles. Add or edit a profile, enable it and choose one ReactOS profile for automatic builds. Pause leaves receipts queued. Removing a profile preserves media and snapshots. The default profile follows the worker architecture. Other profiles start disabled.
+- **Build and source** selects an installed bare mirror for the trusted upstream and a disk-backed workspace under `build/jobs` or `build/jobs-name`. Provision additional mirrors under `mirrors/name.git`. Compile jobs defaults to the build CPU limit. Ninja stops after 12 failures by default. The image, network isolation and compiler scratch policy stay under service control.
+- **Workers and timeouts** changes global resource limits and deadlines. Each native profile has its own vCPU count, RAM and FAT32 scratch size.
+- **Server logs** shows the latest 20 jobs, filtered worker output, stage history and notification status at unlock or save. Each private file contributes its last 8 KiB after filtering. Files over 2 MiB are omitted. The viewer mounts the Rewind logs directory read-only.
+- **Cleanup preview** lists revision directories by modification time after keeping the newest five by default. Saving a different count updates the preview. Queued revisions are protected, and active jobs suspend the preview. No files are deleted.
+
+For a manual run with a named profile use `python -B scripts/run_all.py /path/to/lab.toml --deployment "$VMTEST_ROOT" --profile w2k3`. Server 2003 is manual only and keeps the hardware settings in its verified snapshot. The profile must be enabled and have matching private media in the lab file. Legacy standalone `--target` commands use their own lab configuration.
+
+The worker reads settings once per job. The editable values take precedence over environment defaults. The packager and isolated runner read the same private native profile. Prepared media must already match guest timeouts.
+
+Each ReactOS profile defaults to **Golden**. The runner verifies its saved boot under `snapshots/<profile>/<arch>/<commit>/` using the actual ISO, QEMU and disk hashes, VM configuration and boot log. Keep that tree private and disk-backed. The build container cannot mount it. Workers always restore separate writable copies. **Per worker** uses independent boots with no persistent native cache. The Workers page records which mode ran and whether the baseline was reused.
+
+A successful compile records the revision, architecture, builder image and recipe fingerprint. A repeat job can reuse that output and regenerate the dispatch ISO with stable timestamps. Cleanup still removes ISOs and disposable disks on success, cancellation and recovery. Retain space for one QCOW2 per cached build and profile. For standalone `run_isolated.py`, pass `--snapshot-cache` with a private writable directory reserved for the target and revision.
+
+### Jobs
+
+Unlock **Settings → Jobs**. Choose an action, review the selection, then confirm with the admin password. Actions use saved profiles. Saving settings never starts a job. **Refresh jobs** updates the list and logs. **Open job** follows the queue and worker status.
+
+- **Start job** uses a commit from an existing signed push and one enabled ReactOS profile. All visible native tests is the default. For a subset, choose **Select suites or individual tests**, filter by executable or case, and check cases or use **Select matches**. Clearing the filter preserves selections. Without a matching catalog, first run the full build. Server 2003 remains a separate manual workflow.
+- **Retry job** creates a new receipt for the same commit, target profile and selection. Resource limits and test deadlines come from the saved profile at job start. Historical automatic jobs from before named profiles use the original i386 profile.
+- **Rerun failed tests** requires a matching completed native report and selects only failed native cases for that job, architecture and revision. Skipped tests and private host checks are excluded. The runner checks every requested ID against the newly built catalog before launching guests.
+- **Cancel job** marks only the chosen receipt. The worker handles queued cancellation on its next poll, including while paused. During fetch, build and testing it checks once per second and stops the job's process group and labeled containers. The normal cleanup path removes its temporary media and scratch files. Completed evidence remains available.
+
+Administrator requests use the same authenticated POST as settings. The viewer can write queue receipts and cancellation markers. The worker owns process control. Keep the worker's Docker socket and private configuration outside the viewer.
+
+`GET /admin/` serves the sign-in form when enabled. `POST /admin/settings` requires the admin password in JSON and the custom request header on every read or save. Keep the dedicated rate limit. The default nginx template also requires the dashboard login. On installations with public read-only reports, preserve their existing public GET policy and omit the nginx Basic login on this POST route so the viewer handles the separate admin login. Keep the webhook and report method restrictions intact.
+
+### Job completion webhook
+
+Delivery starts off. Provision `web/notify.json` at the deployment root with mode 0600, owned by the worker. Use an approved HTTPS URL and a separate random signing secret of at least 32 bytes. Keep the file outside the viewer mounts and Git. The worker timer refreshes availability. Reopen Settings and choose **Failures only** or **Every completed job**.
+
+```json
+{"url":"https://receiver.example/rewind","secret":"<separate random signing secret>"}
+```
+
+The worker sends one POST after cleanup for a completed or failed job. The body includes `event` (`job.finished`), `job`, `repository`, `commit`, `profile`, `stage`, `failed`, `path` and `utc`. Verify `X-Rewind-Signature` against `sha256=` followed by the lowercase HMAC-SHA256 hex digest of the raw body with the UTF-8 secret. Deduplicate by job ID. The worker uses a five-second socket timeout, follows no redirects and records delivery separately from test status. Delivery is best effort, with no replay after a worker crash.
 
 ## Managed run lifecycle
 

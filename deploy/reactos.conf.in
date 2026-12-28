@@ -1,3 +1,7 @@
+limit_req_zone $binary_remote_addr zone=rewind_viewer:1m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=rewind_push:1m rate=2r/s;
+limit_req_zone $binary_remote_addr zone=rewind_admin:1m rate=10r/m;
+
 server {
     listen 80;
     listen [::]:80;
@@ -16,16 +20,27 @@ server {
     ssl_certificate ${VMTEST_TLS_CERT};
     ssl_certificate_key ${VMTEST_TLS_KEY};
     access_log off;
+    limit_req_status 429;
     add_header Strict-Transport-Security "max-age=15552000" always;
     proxy_set_header Host 127.0.0.1:${VMTEST_PORT};
     proxy_set_header Authorization "";
     proxy_pass_request_headers on;
     location = /hooks/github {
+        limit_req zone=rewind_push burst=20 nodelay;
         limit_except POST { deny all; }
         client_max_body_size 25m;
         proxy_pass http://127.0.0.1:${VMTEST_PORT};
     }
+    location = /admin/settings {
+        limit_req zone=rewind_admin burst=4 nodelay;
+        auth_basic "ReactOS tests";
+        auth_basic_user_file ${VMTEST_HTPASSWD};
+        limit_except POST { deny all; }
+        client_max_body_size 4k;
+        proxy_pass http://127.0.0.1:${VMTEST_PORT};
+    }
     location / {
+        limit_req zone=rewind_viewer burst=50 nodelay;
         auth_basic "ReactOS tests";
         auth_basic_user_file ${VMTEST_HTPASSWD};
         limit_except GET { deny all; }

@@ -1,5 +1,8 @@
 """Exercise the local results viewer with synthetic reports and no guests."""
 
+import base64
+import gzip
+import hashlib
 import json
 import threading
 from http.client import HTTPConnection
@@ -17,12 +20,29 @@ def viewer(tmp_path):
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
 
-        def request(path, *, host=None, method="GET"):
+        def request(path, *, host=None, method="GET", encoding=None):
             conn = HTTPConnection(address, port, timeout=3)
             try:
-                conn.request(method, path, headers={} if host is None else {"Host": host})
+                headers = {} if host is None else {"Host": host}
+                if encoding:
+                    headers["Accept-Encoding"] = encoding
+                conn.request(method, path, headers=headers)
                 response = conn.getresponse()
                 assert response.getheader("Access-Control-Allow-Origin") is None
+                if response.getheader("Content-Type", "").startswith("text/html"):
+                    policy = response.getheader("Content-Security-Policy")
+                    scripts = policy.split("script-src ")[1].split(";")[0]
+                    assert "'unsafe-inline'" not in scripts
+                    assert response.getheader("X-Frame-Options") == "DENY"
+                    page = response.read()
+                    for block in page.split(b"<script>")[1:]:
+                        script = block.split(b"</script>")[0].replace(b"\r\n", b"\n")
+                        if script:
+                            digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
+                            assert f"'sha256-{digest}'" in scripts
+                    return response.status, page
+                if response.getheader("Content-Encoding") == "gzip":
+                    assert response.getheader("Vary") == "Accept-Encoding"
                 return response.status, response.read()
             finally:
                 conn.close()
@@ -36,6 +56,8 @@ def viewer(tmp_path):
 
 
 def test_dynamic_index_and_local_origin(viewer, tmp_path):
+    assert viewer("/admin/")[0] == 404
+    assert viewer("/admin/settings", method="POST")[0] == 404
     for path in ("/", "/index.html"):
         status, page = viewer(path)
         assert status == 200 and b"/api/runs" in page
@@ -53,6 +75,40 @@ def test_dynamic_index_and_local_origin(viewer, tmp_path):
     for host in ("127.0.0.1", "127.0.0.1:0", "attacker.invalid"):
         assert viewer("/api/runs", host=host)[0] == 403
     assert viewer("/api/runs", method="POST")[0] in (405, 501)
+
+
+def test_history_reuses_unchanged_results_and_refreshes_on_edit_or_removal(viewer, tmp_path, monkeypatch):
+    from vmtest import run_index
+    builds = []
+    original = run_index.index_runs
+
+    def counted(*args, **kwargs):
+        builds.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(run_index, "index_runs", counted)
+    run = tmp_path / "run-example"
+    run.mkdir()
+    (run / "summary.html").touch()
+    path = run / "summary.json"
+    path.write_text(json.dumps(dict(started_utc="2026-12-27T00:00:00Z", status="passed", duration_s=1,
+        cases=[dict(target="reactos", nodeid="a.py::test_x", suite="Guest", html="case-0001.html",
+                    outcome="passed", duration_s=1)])))
+    first = viewer("/api/runs")[1]
+    assert json.loads(first)[0]["status"] == "passed"
+    assert viewer("/api/runs", encoding="gzip;q=0, identity")[1] == first
+    assert len(builds) == 1
+    assert gzip.decompress(viewer("/api/runs", encoding="br, gzip, deflate")[1]) == first
+    path.write_text(path.read_text().replace("passed", "failed"))
+    assert json.loads(viewer("/api/runs")[1])[0]["status"] == "failed"
+    path.rename(run / "removed.json")
+    assert json.loads(viewer("/api/runs")[1]) == []
+
+
+def test_history_does_not_wait_for_worker_status(viewer):
+    page = viewer("/")[1]
+    assert b"/api/jobs" not in page.split(b"const $=id=>")[0]
+    assert b"fetch('/api/jobs'" in page
 
 
 def test_site_excludes_host_checks_from_saved_reports_and_direct_links(viewer, tmp_path):
