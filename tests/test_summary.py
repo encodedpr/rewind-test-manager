@@ -507,6 +507,11 @@ def test_separate(): pass
     suite = 'href="summary.html#module=test_sample.py&amp;suite=TestShared"'
     for page in (summary, pages["test_first"], pages["test_second"]):
         assert module in page and suite in page
+        assert 'class="home" href="../index.html"' in page
+        assert '<nav class="trail" aria-label="Breadcrumb">' in page
+        assert page.count('aria-current="page"') == 1
+    assert 'aria-current="page">Test details' in pages["test_first"]
+    assert 'aria-current="page">Run summary' in summary
     assert suite not in pages["test_other"]
     paths = {row["test"]: row["html"] for row in data["cases"]}
     assert f'href="{paths["test_second"]}">Next test</a>' in pages["test_first"]
@@ -719,6 +724,20 @@ def test_ui(installer):
     assert case["serial"] in (folder / "summary.md").read_text(encoding="utf-8")
 
 
+def test_live_metrics_wrap_without_changing_counts_or_replay():
+    from vmtest.html_report import _test_rows
+    row = dict(nodeid="vmtests/test_performance.py::test_sustained", test="test_sustained",
+               target="reactos", outcome="failed", duration_s=1, html="case.html", json="case.json",
+               metrics=dict(sent_packets=89324, short_sends=5738, throughput_mbps=0.018392815306520892))
+    live, = _test_rows([row])
+    replay, = _test_rows([row], replay=True)
+    assert 'class="num checks metrics">sent_packets 89324' in live
+    assert 'class="metrics">sent_packets 89324' in replay
+    assert 'throughput_mbps 0.018392815306520892' in live
+    plain, = _test_rows([dict(row, metrics={})])
+    assert 'class="num checks">' in plain
+
+
 def test_group_results_and_details(tmp_path):
     from vmtest.html_report import _summary
     from datetime import datetime, timezone
@@ -742,6 +761,7 @@ def test_group_results_and_details(tmp_path):
     assert html.count(">Details</a>") == 4 and 'href="case-0.html">Details</a>' in html
     assert all(label not in html for label in (">Source</a>", ">1 frame</a>", ">Debug</a>"))
     assert 'href="part-001.html#module=module&amp;suite=first"' in html
+    assert 'href="summary.html">Global summary' in html
 
 
 def test_categories_distinguish_guest_suites_and_offline_checks():
@@ -798,3 +818,20 @@ def test_history_boot_error_uses_only_matching_staged_cd(tmp_path):
         (source / "workers.json").write_text(json.dumps(dict(iso_sha256=digest, job_id="d"*64)))
         row = _record(run, data)
         assert row["revision"] == ("b"*40 if digest=="a"*64 else "")
+
+
+def test_compare_assertion_changes_even_when_status_unchanged():
+    from vmtest.run_index import _SCRIPT
+    import pytest
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node unavailable")
+    js = "const runs=[];" + _SCRIPT.partition("function element(")[0] + """
+const assert=require('node:assert/strict');
+const a={outcome:'failed',rate:'8/10 (80%)'}, b={...a,rate:'7/10 (70%)'};
+assert.equal(change(a,b),'Results changed');
+assert.equal(change(a,{...a}),'Unchanged');
+assert.equal(change(a,{...a,outcome:'passed'}),'Recovery');
+assert.equal(change(a,{...a,time:3.2}),'Unchanged');
+"""
+    subprocess.run([node,"-e",js],check=True,timeout=10)

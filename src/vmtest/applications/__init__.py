@@ -56,6 +56,13 @@ def preflight(key, label):
     for name in _packages(suite, label, settings):
         if "Apps/" + name not in manifest.get("assets", {}):
             pytest.skip(f"Missing guest package Apps/{name}")
+    media, inputs = INPUTS.get(SCENARIOS.get((key, label)), ([], []))
+    for name in media:
+        if "Media/" + name not in manifest.get("assets", {}):
+            pytest.skip(f"Missing guest fixture Media/{name}")
+    for name in inputs:
+        if not settings.get(name):
+            pytest.skip(f"Missing App setting {name}")
     return suite, settings, manifest["sha256"][path.name]
 
 

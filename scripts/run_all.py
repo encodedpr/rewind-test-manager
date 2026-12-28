@@ -17,6 +17,7 @@ import pytest
 
 from pack_rostests import pack, sha256
 from prepare_desktop import prepare
+from vmtest import job_control
 from vmtest.config import REPO_ROOT, native_settings, results_dir, iso_available
 from vmtest.rostests import generate, plan, visible_cases
 
@@ -183,11 +184,16 @@ def pytest_run(work, name, nodes, **overrides):
 
 
 class DesktopSelection:
+    def __init__(self, suites=None):
+        self.suites = suites
+
     def pytest_collection_finish(self, session):
         from vmtest import applications
         self.installed, self.live = [], []
         for item in session.items:
             key, _ = item.obj.application_case
+            if self.suites is not None and key not in self.suites:
+                continue
             group = self.installed if "exe" in applications.CATALOG["suites"][key] else self.live
             group.append(item.nodeid)
 
@@ -198,11 +204,20 @@ def take_desktop_inputs():
 
 
 def desktop_runs(work, state, workers, inputs):
-    selection = DesktopSelection()
+    selection = DesktopSelection(state.get("app_suites"))
     status = pytest.main(["--collect-only", "-qq", "-p", "no:cacheprovider", "tests/test_ahk.py"],
                          plugins=[selection])
     if status != pytest.ExitCode.OK:
         raise RuntimeError(f"Desktop collection failed (pytest exit {status})")
+    if state.get("app_livecd"):
+        # The dispatch LiveCD provides writable FAT32 folders for all App cases.
+        selection.installed.extend(selection.live)
+        selection.live.clear()
+        if (wanted := state.get("app_nodes")) is not None:
+            if (not isinstance(wanted, list) or not wanted or not all(isinstance(n, str) for n in wanted)
+                    or len(wanted) != len(set(wanted)) or not set(wanted) <= set(selection.installed)):
+                raise ValueError("Unknown or duplicate Python App selection")
+            selection.installed = wanted
     groups = partitions(selection.installed, workers)
     jobs = [(f"desktop-{i}", "installed", group) for i, group in enumerate(groups, 1)]
     if selection.live and state.get("target") != "ws2003":
@@ -210,7 +225,8 @@ def desktop_runs(work, state, workers, inputs):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = [pool.submit(pytest_run, work, name, subset, VMTEST_WORKER=name,
                                VMTEST_AHK_ISO=state["desktop"], VMTEST_AHK_CONFIG=str(work / (profile + ".toml")),
-                               **inputs)
+                               **({"VMTEST_DESKTOP_WORK": str(Path(state["scratch"]) / name)}
+                                  if "scratch" in state else {}), **inputs)
                    for name, profile, subset in jobs]
     return [job.result() for job in results]
 
@@ -259,16 +275,152 @@ def finish(output, runs):
     return read(output / "summary.json")["exit_code"]
 
 
+def replay_properties(item):
+    """Read only the external suite's public reporting fields from this JUnit case."""
+    from math import isfinite
+
+    fields = {"rewind_module": "module", "rewind_suite": "suite",
+              "rewind_status": "historical_status", "rewind_metrics": "metrics"}
+    result = {}
+    for prop in item.findall("properties/property"):
+        key = fields.get(prop.get("name"))
+        if not key:
+            continue
+        value = prop.get("value", "").strip()
+        if key in result:
+            raise ValueError(f"Duplicate replay property {key}")
+        if key == "historical_status":
+            if value not in ("passed", "failed", "unknown"):
+                raise ValueError("Invalid historical status")
+        elif key == "metrics":
+            value = json.loads(value)
+            if (not isinstance(value, dict) or any(
+                    not re.fullmatch(r"[\w.%-]+", name) or type(n) not in (int, float)
+                    or (isinstance(n, float) and not isfinite(n)) for name, n in value.items())):
+                raise ValueError("Expected named finite numeric replay metrics")
+        elif not value or not value.isprintable() or "::" in value or "/" in value or "\\" in value:
+            raise ValueError(f"Invalid replay {key} label")
+        result[key] = value
+    return result
+
+
+def networking_suite(args, parser):
+    """Explicit external lab runs have their own evidence and never enter build history."""
+    from datetime import datetime, timezone
+    import time
+    from xml.etree import ElementTree
+    from vmtest.report import RunSummary, write_reports
+
+    cfg = tomllib.loads(args.config.read_text(encoding="utf8"))
+    net = cfg.get("networking", {})
+    base = args.config.resolve().parent
+    live = args.networking_live
+    key, tests = ("live_config", "vmtests") if live else ("replay", "tests")
+    if not net.get("suite") or not net.get(key):
+        parser.error(f"Configure [networking] suite and {key}")
+    suite = (base / net["suite"]).resolve()
+    private = (base / net[key]).resolve()
+    if not ((suite / "pyproject.toml").is_file() and (suite / "routerqa").is_dir()
+            and (suite / tests).is_dir() and (private.is_file() if live else private.is_dir())):
+        parser.error(f"Expected external {tests} and private {key}")
+    if live and (args.router_source or args.router_base or args.router_changed):
+        parser.error("Router selection requires --networking-replay")
+    if live:
+        net = {}  # Offline change selection never scopes live guest trials.
+    source = args.router_source or (base / net["source"] if net.get("source") else None)
+    ref = args.router_base or net.get("base")
+    changed = args.router_changed or net.get("changed", [])
+    if ref and not source:
+        parser.error("--router-base requires a ReactOS source directory")
+    if not isinstance(changed, list) or not all(isinstance(p, str) and p for p in changed):
+        parser.error("Expected a list of changed paths")
+    options = ["--router-replay=" + str(private)]
+    if source:
+        options.append("--router-source=" + str(source.resolve(strict=True)))
+    if ref:
+        options.append("--router-base=" + ref)
+    options.extend("--router-changed=" + name for name in changed)
+    env = {k:v for k,v in os.environ.items() if not k.upper().startswith(("VMTEST_", "PYTEST_", "ROUTER_", "PYTHONPATH"))}
+    env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", ROUTER_QA_LIVE="0")
+    results = (base / cfg.get("results", REPO_ROOT / "results")).resolve()
+    if results.is_relative_to(private) or results.is_relative_to(suite):
+        parser.error("Keep reports outside the networking source and evidence directories")
+    results.mkdir(exist_ok=True, parents=True)
+    if live:
+        folder = Path(tempfile.mkdtemp(dir=results, prefix="live-networking-"))
+        output = folder / "evidence"
+        output.mkdir(mode=0o700)
+        env.update(ROUTER_QA_LIVE="1", ROUTER_QA_CONFIG=str(private), ROUTER_QA_OUTPUT=str(output))
+        options = ["-k", args.live_filter] if args.live_filter else []
+    else:
+        options.extend(["--deselect=tests/test_live.py::test_live_services", "--ignore=tests/live"])
+    started, clock = datetime.now(timezone.utc), time.monotonic()
+    with tempfile.TemporaryDirectory(dir=results) as tmp:
+        xml = Path(tmp) / "cases.xml"
+        cmd = [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+               "-c", "pyproject.toml", tests, "--tb=short", "--junitxml=" + str(xml), *options]
+        status = subprocess.run(cmd, cwd=suite, env=env).returncode
+        if status not in (0, 1, 5):
+            return status
+        cases = []
+        for item in ElementTree.parse(xml).iter("testcase"):
+            cls, name = item.attrib["classname"], item.attrib["name"]
+            area = next((p[5:] for p in cls.split(".") if p.startswith("test_")), "other")
+            label = {"live":"Live safeguards", "tcp":"TCP", "udp_bound":"UDP bound"}.get(area, area.replace("_", " ").title())
+            outcome = next((label for tag, label in (("error","error"), ("failure","failed"), ("skipped","skipped"))
+                            if item.find(tag) is not None), "passed")
+            row = dict(id=len(cases)+1, nodeid=f"{cls}::{name}", module="Networking",
+                       suite=label, test=name, target="Live guest" if live else "Historical replay",
+                       outcome=outcome, duration_s=float(item.attrib["time"]))
+            row.update(replay_properties(item))
+            if live:
+                if "historical_status" in row:
+                    raise ValueError("Historical status in live results")
+                if (skip := item.find("skipped")) is not None:
+                    row["reason"] = skip.get("message", "Skipped")
+                for tag in ("failure", "error"):
+                    if (problem := item.find(tag)) is not None:
+                        row["reason"] = problem.get("message", tag)[:512]
+            cases.append(row)
+    data = RunSummary.summarize(cases, [], started, time.monotonic() - clock, status)
+    if live:
+        data.update(mode="live", replay=False)
+        write_reports(folder, data)
+        print("Live regressions:", folder / "summary.html")
+        return status
+    data.update(mode="replay", replay=True, notice="Historical replay and offline checks. No guest booted.",
+                selection=dict(source_diff=bool(source), base=(ref or "HEAD") if source else None,
+                               changed_paths=len(changed)))
+    folder = Path(tempfile.mkdtemp(dir=results, prefix="replay-networking-"))
+    write_reports(folder, data)
+    print("Networking replay:", folder / "summary.html")
+    return status
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Private lab TOML file")
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--target", choices=("reactos", "ros-amd64", "w2k3"), default="reactos")
     select.add_argument("--profile", help="Use a named profile from settings/worker.json")
+    select.add_argument("--networking-replay", action="store_true", help="Run external networking tests offline only")
+    select.add_argument("--networking-live", action="store_true", help="Explicit private guest lab")
+    parser.add_argument("--live-filter", help="pytest -k selection for --networking-live")
+    parser.add_argument("--router-source", type=Path)
+    parser.add_argument("--router-base")
+    parser.add_argument("--router-changed", action="append", metavar="PATH")
     parser.add_argument("--deployment", type=Path, default=REPO_ROOT.parent)
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--check-apps", action="store_true", help="Inventory local requirements without booting")
     args = parser.parse_args()
+    if args.live_filter and not args.networking_live:
+        parser.error("--live-filter requires --networking-live")
+    if args.networking_replay or args.networking_live:
+        if args.stage_only or args.check_apps:
+            parser.error("Networking suite runs separately from staging and App checks")
+        return networking_suite(args, parser)
+    if args.router_source or args.router_base or args.router_changed:
+        parser.error("Router selection requires --networking-replay")
     profile = None
     if args.profile is not None:
         from vmtest import admin
@@ -283,6 +435,9 @@ def main():
         print(f"Skipping {args.target} without a configured target")
         return 0
     lab = target_profile(config, args.target)
+    test_policy = profile["tests"] if profile else None
+    if test_policy and not job_control.app_suites(test_policy):
+        lab["desktops"] = False
     os.chdir(REPO_ROOT)
     if args.check_apps:
         from vmtest.applications import requirements
@@ -344,6 +499,16 @@ def main():
     os.environ.update({k: str(work) for k in previous})
     try:
         state = stage(lab, work, cfg)
+        native_nodes = ["tests/test_rostests.py"]
+        if test_policy:
+            state.update(tests=test_policy, app_suites=job_control.app_suites(test_policy))
+            if args.target != "w2k3":
+                visible = visible_cases(read(Path(state["catalog"])))
+                native_nodes = job_control.native_nodes(test_policy, visible)
+                state["selected_cases"] = len(native_nodes)
+                # Suite selectors keep large Windows runs below the command-line limit.
+                native_nodes = list(dict.fromkeys(n.rsplit("::", 1)[0] for n in native_nodes))
+            (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
     finally:
         for key, value in previous.items():
             if value is None:
@@ -358,15 +523,20 @@ def main():
                 name = {"native": "iso", "desktop": "desktop_iso"}.get(key, key)
                 print(f"{name} = {json.dumps(state[key])}")
         return 0
+    if not native_nodes and "desktop" not in state:
+        raise ValueError("No matching tests with available media")
     with global_progress(work) as output:
         if args.target == "w2k3":
             return finish(output, desktop_runs(work, state, cfg["max_parallel"], inputs))
         golden = cache / "snapshots" / (args.profile or args.target) / cfg["arch"] / read(Path(state["catalog"]))["reactos_commit"]
-        native = pytest_run(work, "native", ["tests/test_rostests.py"], VMTEST_ROSTESTS_ISO=state["native"],
-                            VMTEST_ROSTESTS_CATALOG=state["catalog"],
-                            VMTEST_SNAPSHOT_CACHE=str(golden) if policy == "golden" else "")
-        desktops = desktop_runs(work, state, cfg["max_parallel"], inputs) if "desktop" in state else []
-        return finish(output, [native, *desktops, host_run(work)])
+        runs = []
+        if native_nodes:
+            runs.append(pytest_run(work, "native", native_nodes, VMTEST_ROSTESTS_ISO=state["native"],
+                                   VMTEST_ROSTESTS_CATALOG=state["catalog"],
+                                   VMTEST_SNAPSHOT_CACHE=str(golden) if policy == "golden" else ""))
+        if "desktop" in state:
+            runs.extend(desktop_runs(work, state, cfg["max_parallel"], inputs))
+        return finish(output, [*runs, host_run(work)])
 
 
 if __name__ == "__main__":

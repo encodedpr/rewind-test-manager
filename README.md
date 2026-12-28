@@ -65,9 +65,41 @@ ReactOS uses FAT32. AMD64 runs native and host tests. The ReactOS MinGW AMD64 bu
 
 Put pytest files under `tests/test_*.py` or matching guest executables under [tests/rostests](tests/rostests/). The runner discovers build outputs, checks cached media and rebuilds changed inputs. Never execute guest tests on the host.
 
-For i386 Apps, set `desktops = true` and supply `installed` and `live` preparation profiles without a baseline. Set package, fixture program and service overrides under `[suite."7-Zip/9.20"]` or the appropriate [suite name](src/vmtest/applications/catalog.json). Keep passwords in the environment. `--check-apps` lists missing inputs. The downloader verifies SHA-256, leaves existing files alone and exits nonzero for incomplete lists. Entries with dashes need manual verification. Use a dedicated Apps folder. Every file in it goes on the CD.
+On the [managed worker](deploy/README.md), full ReactOS i386 jobs include Python Apps by default. Open **Settings → VM targets → Test modules and suites** to set each target's defaults. Expand a module to change individual suites. In **Jobs**, choose **Choose modules and suites** to narrow one run. Disabled suites stay locked until the target is edited. Local `run_all.py --profile` uses the same settings. In history, **Only changed results** hides unchanged tests and timing-only differences. Assertion deltas remain visible even when the test outcome stays the same.
+
+For local i386 Apps, set `desktops = true` and supply `installed` and `live` preparation profiles without a baseline. Set package, fixture program and service overrides under `[suite."7-Zip/9.20"]` or the appropriate [suite name](src/vmtest/applications/catalog.json). Keep passwords in the environment. `--check-apps` lists missing inputs. The downloader verifies SHA-256, leaves existing files alone and exits nonzero for incomplete lists. Entries with dashes need manual verification. Use a dedicated Apps folder. Every file in it goes on the CD.
 
 Router tests require a dedicated isolated `VMTEST_TARGETS` file and explicit `VMTEST_TARGET`. Installer tests can overwrite a disposable disk. Keep those targets separate from installed desktops.
+
+## Live regressions
+
+New i386 builds include `rewind_network.exe` in the normal native pool. The eight ConnectEx and UDP checks use guest loopback with no NIC. See **Networking** in the report. The suite follows **Other native** and its target or job override. Existing CDs keep their original catalog until repacked.
+
+On Skynet, full i386 jobs also run the private Linux QEMU lab when installed. Under **Settings → Test modules and suites → Live regressions**, select kernel, links, native, performance, platform or services. Job overrides respect target locks. Missing functions or services in a stock build appear as skipped with their prerequisite. The lab uses isolated Ethernet peers and a separate disposable guest for each workload. The live suites share the configured worker pool. Cases sharing a fixture use the same boot and each guest counts toward the VM limit. See [Linux lab setup](deploy/README.md#linux-guest-regressions).
+
+For an external lab with a trusted `vmtests/` suite, add `live_config = "../../router-private/live.toml"` under `[networking]` below. Run `python -B scripts/run_all.py results/networking.local.toml --networking-live` explicitly. Use `--live-filter native_batch` for a single pytest selection. This gives the suite a private, empty evidence directory and writes separate `live-networking-*/summary.html` and JSON reports. The external suite owns VM admission, isolation and cleanup. Keep its paths and evidence private.
+
+## Local lab replay
+
+Use a trusted external pytest checkout and a separate private evidence directory. For sibling checkouts, create `results/networking.local.toml` with these paths relative to the config file.
+
+```toml
+[networking]
+suite = "../../reactos-router-tests"
+replay = "../../router-private/replay"
+```
+
+```powershell
+python -B scripts/run_all.py results/networking.local.toml --networking-replay
+python -B scripts/run_all.py results/networking.local.toml --networking-replay --router-source ../reactos-router --router-base HEAD
+python -B scripts/run_all.py results/networking.local.toml --networking-replay --router-changed base/services/dnsd/service.c
+```
+
+With no comparison requested, the full offline suite runs. **Any code change runs every offline case**, including platform and performance checks. The DNS example above runs the same cases as the first command. A documentation-only change or an explicitly clean Git comparison runs infrastructure checks only.
+
+Repeat `--router-changed` for multiple paths. The external suite combines them with any Git diff. For recurring jobs set `source`, `base` and `changed = ["path"]` in `[networking]`. Command-line options override corresponding config values. CLI source paths are relative to the working directory.
+
+Replay forces `ROUTER_QA_LIVE=0`, excludes live service trials and runs offline checks including loopback and simulated peers. Open the printed `replay-networking-*/summary.html` for grouped results or `summary.json` for automation. The replay outcome describes the current validation. Original status and recorded metrics come from the saved experiment. Private evidence stays in place. Replay reports stay separate from fresh OS runs, comparisons and merged summaries.
 
 ## Read results
 

@@ -49,7 +49,7 @@ def test_run_once(tmp_path, monkeypatch, arch):
     assert Path("status", "a"*64 + ".build.log").read_bytes() == b"bash output\n"
     assert calls[0][-1] == calls[1][2] == sha
     assert "https://github.com/sample/testing-os.git" in calls[0]
-    assert calls[2][-1] == "8" and "--network=none" in calls[2]
+    assert calls[2][-1] == "10" and "--slot-socket" in calls[2] and "--network=none" in calls[2]
     assert "--user=2345:6789" in calls[2]
     assert "VMTEST_JOB_ID=" + "a"*64 in calls[2]
     phases = Path("status", "a"*64 + ".jsonl").read_text(encoding="utf8").splitlines()
@@ -143,6 +143,16 @@ def test_worker_pins_settings_through_pack_and_run(tmp_path, monkeypatch, manage
         cfg.update(push_target="large", build_jobs=8, fail_limit=4)
         cfg["targets"]["large"] = dict(cfg["targets"]["ros-amd64"], enabled=True, snapshot_policy=policy)
     settings.write_text(json.dumps(cfg))
+    for folder in ("inputs", "suite"):
+        Path("private/vmtests", folder).mkdir(parents=True)
+    checked = []
+    original = push_worker.subprocess.run
+    def verify(args, **kw):
+        if args[0] == "sha256sum":
+            checked.append(args[-1])
+            return
+        return original(args, **kw)
+    monkeypatch.setattr(push_worker.subprocess, "run", verify)
     calls = []
     def simulate(args, **kw):
         calls.append((args, kw.get("env")))
@@ -157,7 +167,20 @@ def test_worker_pins_settings_through_pack_and_run(tmp_path, monkeypatch, manage
     assert calls[0][0][2] == cfg["mirror"]
     assert calls[1][1]["VMTEST_BUILD_CPUS"] == "5"
     assert calls[1][1]["VMTEST_WORKSPACE"] == cfg["workspace"]
-    args = calls[2][0]
+    args = calls[-1][0]
+    assert ("--apps-iso" in args) == (not managed)
+    assert checked == ([] if managed else ["suite.sha256", "inputs.sha256"])
+    assert any(str(arg).endswith(":/lab-slots:ro") for arg in args) == (not managed)
+    assert any(str(arg).endswith(":/lab/inputs:ro") for arg in args) == (not managed)
+    assert any(str(arg).startswith("VMTEST_LAB_BUILD=") for arg in args) == (not managed)
+    assert args[args.index("--test-policy")+1] == "/test-policy.json"
+    pinned = json.loads(Path("status", "a"*64 + ".profile.json").read_bytes())
+    assert pinned["tests"]["modules"].get("apps", False) == (not managed)
+    if not managed:
+        pack = calls[-2][0]
+        assert "--ahk" in pack and "--reproducible" in pack and "--network=none" in pack
+        assert any(p.endswith(":/apps:ro") for p in pack)
+        assert not any(":/golden" in p or ":/ci/results" in p for p in pack)
     assert ("--snapshot-cache" in args) == (policy == "golden")
     assert any(arg.endswith(":/golden") and "1"*40 in arg for arg in args) == (policy == "golden")
     assert args[-1] == "3" and "--cpus=7" in args and "--memory=9g" in args

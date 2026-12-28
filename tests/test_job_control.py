@@ -85,6 +85,30 @@ def test_failed_replay_bound_to_exact_job(lab):
     assert record["sha"] == sha and record["nodes"] == [test["nodeid"]]
 
 
+def test_app_failures_combined_and_alone(lab):
+    sha, key, index, action = lab
+    Path("status", key+".txt").write_text("Finished with test failures")
+    run = Path("results/run-global-example")
+    run.mkdir()
+    (run/"app-job.json").write_text(json.dumps(dict(job_id=key, sha=sha)))
+    test = dict(job_id=key, reactos_commit=sha, application={"suite":"7-Zip/9.20"}, target="reactos",
+                outcome="failed", nodeid="tests/test_ahk.py::Test_7_Zip_9_20::test_1_install")
+    (run/"summary.json").write_text(json.dumps(dict(cases=[test, dict(test, outcome="skipped")])))
+    path, record = action("failed")
+    assert record["app_nodes"] == [test["nodeid"]] and record["apps_only"] and record["nodes"] is None
+    Path("status", path.stem+".txt").write_text("Finished with test failures")
+    assert action("retry", path.stem)[1]["app_nodes"] == record["app_nodes"]
+    native = Path("results/run-test")
+    (native/"workers.json").write_text(json.dumps(dict(job_id=key, arch="i386")))
+    (native/"summary.json").write_text(json.dumps(dict(cases=[dict(
+        test, native_selected=True, application=None, nodeid=control.node("kmtest.exe:ok"))])))
+    _, mixed = action("failed")
+    assert mixed["app_nodes"] == record["app_nodes"] and mixed["nodes"] and not mixed.get("apps_only")
+    (run/"summary.json").write_text(json.dumps(dict(cases=[dict(test, job_id="0"*64)])))
+    with pytest.raises(ValueError):
+        action("failed")
+
+
 def test_running_cancel_only_stops_job_group(tmp_path, monkeypatch):
     cancel = tmp_path/"cancel"
     stopped = []
@@ -144,3 +168,88 @@ def test_selected_job_mounts_only_requested_nodes_and_cleans_on_cancel(lab, monk
     assert not Path("tmp", path.stem).exists() and not Path("status/active").exists()
     row = worker_view.jobs(Path("results"), Path("queue"), "sample/os", path.stem)
     assert row["ended"] and row["stage"] == "Cancelled" and row["selected"] == 1
+
+
+def test_apps_scope_persists_on_retry_and_requires_enabled_profile(lab):
+    sha, key, _, action = lab
+    path, record = action("start", target="reactos", selection="apps")
+    assert record["apps_only"] and record["nodes"] is None
+    Path("status", path.stem + ".txt").write_text("Finished")
+    _, retry = action("retry", path.stem)
+    assert retry["apps_only"] and retry["sha"] == sha
+    cfg = admin.defaults()
+    cfg["targets"]["reactos"]["tests"]["modules"]["apps"] = False
+    with pytest.raises(ValueError, match="Enable Apps"):
+        control.command(Path.cwd(), Path("results"), "sample/os", cfg, control.catalogs([]),
+                        dict(action="start", job=key, target="reactos", selection="apps"), admin.write)
+
+
+def test_module_override_and_retry_keep_original_selection(lab):
+    sha, key, index, action = lab
+    policy = dict(modules=dict(wine=True, api=False, kernel=False, other=False, apps=False),
+                  suites={"kernel32_apitest.exe": True, "7-Zip/9.20": True})
+    path, request = action("start", target="reactos", selection=policy)
+    assert request["tests"] == policy and request["nodes"] is None
+    assert action("start", target="reactos", selection="all")[1]["tests"]["modules"]["api"]
+    assert control.app_suites(policy) == ["7-Zip/9.20"]
+    assert control.native_nodes(policy, ["kernel32_apitest.exe:one", "kmtest.exe:ok", "new_winetest.exe:t"]) == [
+        control.node("kernel32_apitest.exe:one"), control.node("new_winetest.exe:t")]
+    Path("status", path.stem+".txt").write_text("Finished")
+    assert action("retry", path.stem)[1]["tests"] == policy
+    Path("status", key+".txt").write_text("Finished")
+    Path("status", key+".profile.json").write_text(json.dumps(dict(profile="reactos", arch="i386", tests=policy)))
+    assert action("retry")[1]["tests"] == policy
+
+
+def test_module_validation_blocks_empty_unknown_and_wrong_arch(lab):
+    _, _, _, action = lab
+    modules = dict(wine=False, api=False, kernel=False, other=False, apps=False)
+    for suites in ({}, {"../x.exe":True}, {"fake":True}, {"kmtest.exe":1}, {"kmtest.exe":False}):
+        with pytest.raises(ValueError):
+            action("start", target="reactos", selection=dict(modules=modules, suites=suites))
+    cfg = admin.defaults()
+    cfg["targets"]["ros-amd64"]["tests"]["suites"]["7-Zip/9.20"] = True
+    with pytest.raises(ValueError):
+        admin.validate(cfg)
+
+
+def test_disabled_suites_locked_for_all_job_modes(lab):
+    import copy
+    sha,key,index,action = lab
+    original, _ = action("start", target="reactos", selection="all")
+    Path("status", original.stem+".txt").write_text("Finished")
+    cfg = admin.defaults()
+    base = cfg["targets"]["reactos"]["tests"]
+    base["suites"] = {"kernel32_apitest.exe":False, "7-Zip/9.20":False}
+    def submit(**kw):
+        return control.command(Path.cwd(), Path("results"), "sample/os", cfg, index, kw, admin.write)
+    with pytest.raises(ValueError, match="locked"):
+        submit(action="retry", job=original.stem)
+    for suite in base["suites"]:
+        custom = copy.deepcopy(base)
+        del custom["suites"][suite]
+        with pytest.raises(ValueError, match="locked"):
+            submit(action="start", job=key, target="reactos", selection=custom)
+    with pytest.raises(ValueError, match="locked"):
+        submit(action="start", job=key, target="reactos", selection=dict(
+            digest=index["versions"][sha+"/i386"], mask="100"))
+    assert len(list(Path("queue").glob("*.json"))) == 2
+
+
+def test_live_labs_respect_profile_and_job_locks():
+    import copy
+    base = control.default_tests("reactos")
+    assert set(control.lab_suites(base)) == set(control.LAB_SUITES)
+    assert not control.lab_suites(control.default_tests("ros-amd64"))
+    assert not control.lab_suites(control.default_tests("w2k3"))
+    base["suites"]["lab/services"] = False
+    with pytest.raises(ValueError, match="locked"):
+        control.validate_tests(control.default_tests("reactos"), "reactos", base)
+    job = copy.deepcopy(base)
+    job["modules"] = dict.fromkeys(job["modules"], False)
+    job["suites"]["lab/kernel"] = True
+    assert control.lab_suites(control.validate_tests(job, "reactos", base)) == ["lab/kernel"]
+    assert not control.native_nodes(job, ["kmtest.exe:KeEvent"])
+    job["suites"]["lab/unknown"] = True
+    with pytest.raises(ValueError):
+        control.validate_tests(job, "reactos", base)

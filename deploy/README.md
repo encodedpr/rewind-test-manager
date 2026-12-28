@@ -67,7 +67,15 @@ The nginx template uses separate per-IP request limits for the dashboard and web
 
 Register a JSON push webhook at `https://<domain>/hooks/github` with TLS verification enabled and the trimmed webhook secret. Only this POST endpoint bypasses the dashboard login. The viewer verifies the GitHub SHA-256 signature and the configured repository. A successful ping returns 204. Branch pushes return 202 when queued. Tags, deletions and repeated deliveries are ignored.
 
-The single worker saves one receipt in `queue/` per signed payload digest. Stage and log files use the same digest in `status/` and `logs/`. Verify that no job is running before moving a stale status marker aside for a retry. The worker validates the packed revision and image digest. It runs the visible native tests and host checks with container networking disabled and no guest NICs. Review skipped cases and each batch's `stage.json` for unavailable private desktop, installer and router tests. No results are sent to GitHub.
+The single worker saves one receipt in `queue/` per signed payload digest. Stage and log files use the same digest in `status/` and `logs/`. Verify that no job is running before moving a stale status marker aside for a retry. The worker validates the packed revision and image digest. It runs native tests, enabled Python Apps and private host checks with container networking disabled and no guest NICs. Review skipped cases and each batch's `stage.json` for coverage.
+
+**Test modules and suites** under **Settings → VM targets** controls automatic pushes, new default jobs and local `run_all.py --profile` runs. Expand Wine tests, API tests, Kernel tests, Other native tests or Applications to change individual suites. Search matches suite names. Bulk buttons apply to all suites, including those hidden by the search. New suites inherit the module setting. Target settings store module switches and only the individual exceptions under `tests`. Existing Apps choices migrate on load. AMD64 runs native modules only. Server 2003 uses installed Apps in its manual workflow.
+
+The managed worker checks host capacity before each guest launch through a per-job Unix socket. Native cases start with the first ready guest. More guests join the queue as slots free up, up to the configured maximum. The container needs neither host PID access nor the Docker socket. A running job keeps its frozen runner until completion.
+
+**Python Apps** defaults on for managed ReactOS i386 profiles. Full runs stage a separate matching LiveCD with writable FAT32 folders. Apps run after native cases under the same VM limit. Golden mode caches a separate desktop snapshot keyed by the media and VM settings.
+
+Keep verified installers in `private/Apps`, fixtures in `private/Media` and optional `[desktop]` and `[suite]` overrides in `private/apps.toml` under the deployment root. Override these paths with `VMTEST_APPS_DIR`, `VMTEST_MEDIA_DIR` and `VMTEST_APP_PROFILE` within `private/`. Use a dedicated fixture directory. Only matching SHA-256 entries from `ci/packages.txt` are packaged as installers. Missing prerequisites appear as skipped cases. No results are sent to GitHub.
 
 
 ## Settings
@@ -94,9 +102,9 @@ A successful compile records the revision, architecture, builder image and recip
 
 Unlock **Settings → Jobs**. Choose an action, review the selection, then confirm with the admin password. Actions use saved profiles. Saving settings never starts a job. **Refresh jobs** updates the list and logs. **Open job** follows the queue and worker status.
 
-- **Start job** uses a commit from an existing signed push and one enabled ReactOS profile. All visible native tests is the default. For a subset, choose **Select suites or individual tests**, filter by executable or case, and check cases or use **Select matches**. Clearing the filter preserves selections. Without a matching catalog, first run the full build. Server 2003 remains a separate manual workflow.
-- **Retry job** creates a new receipt for the same commit, target profile and selection. Resource limits and test deadlines come from the saved profile at job start. Historical automatic jobs from before named profiles use the original i386 profile.
-- **Rerun failed tests** requires a matching completed native report and selects only failed native cases for that job, architecture and revision. Skipped tests and private host checks are excluded. The runner checks every requested ID against the newly built catalog before launching guests.
+- **Start job** uses a commit from an existing signed push and one enabled ReactOS profile. **Target defaults** follows the saved selection. Use **Choose modules and suites** to narrow one job, or **Python Apps only** for enabled desktop suites. Locked suites require a target edit. For individual native cases, choose **Select native suites or individual tests**, filter by executable or case, and check cases or use **Select matches**. Clearing the filter preserves selections. Without a matching catalog, first run the full build. Server 2003 remains a separate manual workflow.
+- **Retry job** creates a new receipt for the same commit, target profile and selection. Resource limits and test deadlines come from the saved profile at job start. The worker records the selection in the job profile and stage metadata. Retries reuse the saved selection. If the target now locks a selected suite, start a new job with the current defaults or edit the target. Jobs without recorded selections fall back to the current profile. Historical automatic jobs from before named profiles use the original i386 profile.
+- **Rerun failed tests** selects failed native and App cases from matching reports for that job, architecture and revision. Skipped tests and private host checks are excluded. The runner checks requested IDs against the native catalog or collected Python tests.
 - **Cancel job** marks only the chosen receipt. The worker handles queued cancellation on its next poll, including while paused. During fetch, build and testing it checks once per second and stops the job's process group and labeled containers. The normal cleanup path removes its temporary media and scratch files. Completed evidence remains available.
 
 Administrator requests use the same authenticated POST as settings. The viewer can write queue receipts and cancellation markers. The worker owns process control. Keep the worker's Docker socket and private configuration outside the viewer.
@@ -135,3 +143,20 @@ revision or architecture. The global summary contains just the retried cases.
 Set `slow_cases` in `rostests.toml` to exact `executable.exe:test` names.
 The guest and host use `slow_guest_timeout_s` and `slow_case_timeout_s` for
 those cases. Repack the test CD after changing the selection or guest timeout.
+
+## Linux guest regressions
+
+Skynet uses `private/vmtests` under the deployment root. Set `VMTEST_LAB_DIR` to another directory under `private` if needed. A managed i386 full run adds this stage after native and App tests. A specific native selection, failed-node retry, Apps-only run or amd64 job leaves it out. Existing explicit job selections keep their original scope.
+
+The bundle contains two read-only trees. Stage the external project's `pyproject.toml`, `routerqa/__init__.py`, `routerqa/live/*.py`, `vmtests/*.py` and guest C sources, headers and `freeldr.ini` in `suite/`. Keep only approved guest fixtures and digest records in `inputs/`, preserving relative paths from the lab workspace. Keep replay, OS images, credentials and original run evidence out of both directories. From a reviewed staging directory create the manifests with:
+
+```sh
+for tree in suite inputs; do
+  find "$tree" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$tree.sha256"
+  sha256sum -c --quiet "$tree.sha256"
+done
+```
+
+The worker verifies both manifests before mounting the trees. It passes the job's exact output directory, commit and selected suites to pytest. Scratch media stays under the job work directory. The Linux launcher requires the host admission socket and checks QEMU and VirtualBox inventory under the launch lock. All live suites share the configured VM budget (10 on Skynet) and a 12 GiB combined guest RAM ceiling. Each independent boot gets private media and a numbered lab worker. A multi-guest fixture reserves its full topology in the scheduler. Smaller workloads fill remaining slots. The host checks actual guest capacity at each launch. The standalone Windows limit is unchanged. All guest NICs terminate at loopback peers in a network-disabled container. Build tools come from the existing i386 builder and the selected ReactOS output tree.
+
+Open **Live regressions** in the module controls to limit a job to one workload family. Reports use each test's module and suite. Kernel and socket fixture measurements remain separate from the original rostests assertion totals. The service cases require an OS build with both `dhcpd.exe` and `dnsd.exe`. The stock build can still run the IP forwarding and socket tests.

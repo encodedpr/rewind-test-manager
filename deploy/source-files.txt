@@ -21,6 +21,7 @@ guest/core_net.c
 guest/core_status.c
 guest/core_udp.c
 guest/core_wan.c
+guest/rewind_network.c
 guest/runner.c
 guest/title.c
 guest/ui.c
@@ -80,6 +81,7 @@ src/vmtest/hv/rostests.py
 src/vmtest/hv/router.py
 src/vmtest/hv/slots.py
 src/vmtest/hv/vbox.py
+src/vmtest/lab.py
 src/vmtest/live.py
 src/vmtest/report.py
 src/vmtest/results_server.py

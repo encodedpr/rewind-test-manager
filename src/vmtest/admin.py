@@ -58,8 +58,16 @@ def upgrade(cfg, arch):
                                         **({} if os_id == "w2k3" else hardware)) for os_id in SYSTEMS})
     if isinstance(cfg, dict) and isinstance(cfg.get("targets"), dict):
         for target in cfg["targets"].values():
-            if isinstance(target, dict) and target.get("os") in ("reactos", "ros-amd64"):
-                target.setdefault("snapshot_policy", "golden")
+            if isinstance(target, dict) and target.get("os") in tuple(SYSTEMS):
+                if target["os"] != "w2k3":
+                    target.setdefault("snapshot_policy", "golden")
+                if "tests" not in target:
+                    apps = target.pop("apps", True) if target["os"] == "reactos" else True
+                    target["tests"] = job_control.default_tests(target["os"], apps)
+                elif target["os"] == "reactos" and isinstance(target["tests"], dict):
+                    modules = target["tests"].get("modules")
+                    if isinstance(modules, dict):
+                        modules.setdefault("lab", all(modules.get(k) for k in job_control.NATIVE_MODULES))
     return cfg
 
 
@@ -102,7 +110,10 @@ def validate(cfg):
         hardware = () if target["os"] == "w2k3" else HARDWARE
         if hardware and target.get("snapshot_policy") not in ("golden", "worker"):
             raise ValueError("Choose golden or per-worker snapshots.")
-        if set(target) != {"os", "enabled", *hardware} | ({"snapshot_policy"} if hardware else set()):
+        options = {"os", "enabled", *hardware} | ({"snapshot_policy"} if hardware else set())
+        options.add("tests")
+        job_control.validate_tests(target.get("tests"), target["os"])
+        if set(target) != options:
             raise ValueError("Unexpected target options.")
         _bounds(target, hardware)
         if hardware and target["enabled"] and cfg["workers"] * target["memory_mb"] >= cfg["test_memory"] * 1024:
@@ -199,7 +210,8 @@ def diagnostics(root, repository):
                              received=record["received"], done=worker_view.terminal(stage),
                              legacy=bool(stage and not pin and not worker_view.terminal(stage)),
                              profile=json.loads(pin.read_bytes())["profile"] if pin else record.get("profile"),
-                             selected=len(record.get("nodes") or []),
+                             selected=(len(record.get("nodes") or []) + len(record.get("app_nodes") or []))
+                             or ("Apps" if record.get("apps_only") else "Custom" if record.get("custom") else 0),
                              push="source" not in record))
         if len(rows) >= 20:
             continue
@@ -227,6 +239,7 @@ def settings(root, repository, data, results=None):
     runtime = json.loads((status / "runtime.json").read_bytes())
     current = load(root, runtime["rostests"]["arch"])
     index = json.loads((status / "catalogs.json").read_bytes())
+    index["apps"] = {key: "exe" in row for key, row in job_control.app_catalog().items()}
     response = None
     if set(data) == {"password", "command"}:
         try:
@@ -245,6 +258,8 @@ def settings(root, repository, data, results=None):
             return 400, {"error": "Select an installed Git mirror."}
         if current["notify"] != "off" and not runtime.get("webhook_configured"):
             return 400, {"error": "Configure the worker webhook first."}
+        if len(json.dumps(current)) > 60000:
+            return 400, {"error": "Too many individual exceptions. Use module defaults."}
         write(root / CONFIG, json.dumps(current, indent=2).encode())
     elif not response and set(data) != {"password"}:
         return 400, {"error": "Invalid request."}
@@ -286,8 +301,10 @@ def page():
 <div id="past" hidden><label>Job<select id="parentJob"></select></label>
 <p><a id="jobDetails">Job details</a> <span id="jobNote"></span></p></div>
 <div id="selection">
-<label>Test scope<select id="scope"><option value="all">All visible native tests</option>
-<option value="pick">Select suites or individual tests</option></select></label>
+<label>Test scope<select id="scope"><option value="all">Target defaults</option>
+<option value="pick">Select native suites or individual tests</option><option value="apps">Python Apps only</option>
+<option value="custom">Choose modules and suites</option></select></label>
+<div id="jobModules" class="modules" hidden></div>
 <p id="coverage" class="quiet"></p>
 <div id="picker" hidden><div class="grid paths">
 <label>Suite<select id="suite"></select></label>
@@ -305,7 +322,7 @@ def page():
 <label>Automatic builds<select name="push_target" id="automatic"></select></label>
 <p class="quiet">One ReactOS profile handles incoming pushes. Pausing keeps jobs queued.
 Golden snapshots reuse one clean boot across workers and retries for the same build and VM settings.
-Per-worker snapshots boot each VM independently. Server 2003 uses its installed snapshot and runs manually.</p>
+Per-worker snapshots boot each VM independently. New suites inherit their module setting. Disabled suites stay locked for jobs until you edit this target. Server 2003 uses its installed snapshot and runs manually.</p>
 <div id="profiles"></div>
 <template id="row"><div class="row">
 <label>Profile ID<input name="id" required maxlength="24" pattern="[a-z][a-z0-9_\\-]{{0,23}}"></label>
@@ -314,7 +331,8 @@ Per-worker snapshots boot each VM independently. Server 2003 uses its installed 
 <label>Snapshot<select name="snapshot_policy"><option value="golden">Golden</option><option value="worker">Per worker</option></select></label>
 <span class="quiet snapshot" hidden>Uses the installed snapshot settings</span>
 <label class="check"><input type="checkbox" name="enabled">Enabled</label>
-<button type="button">Remove</button></div></template>
+<button type="button">Remove</button>
+<details class="modules"><summary>Test modules and suites</summary><div class="rules"></div></details></div></template>
 <button type="button" id="add">Add profile</button>
 <span class="quiet">Removing a profile keeps its disk and snapshots.</span></details>
 <details><summary>Build and source</summary>
@@ -350,8 +368,8 @@ Disks, snapshots, reports and installers are preserved.</p>
  autocomplete="current-password" maxlength="256"></label><button id="submit" type="submit">Unlock settings</button></div>
 <p id="message" role="status"></p></form>"""
     meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Worker administration")
-    return _page(meta, "Settings", '<a href="/">All runs</a><a href="/workers">Workers</a>',
-                 body, SCRIPT, STYLE, api=True)
+    return _page(meta, "Settings", '<a href="/">All runs</a><a href="/workers">Workers</a>'
+                 '<span aria-current="page">Settings</span>', body, SCRIPT, STYLE, api=True, index="/index.html")
 
 
 STYLE = """
@@ -363,6 +381,17 @@ summary{font-weight:600;font-size:16px;cursor:pointer;padding:12px 0}
 .row{grid-template-columns:1.15fr 1.45fr repeat(3,1fr) 1.25fr auto auto;align-items:end;gap:8px;border-top:1px solid var(--rule);padding:9px 0}
 .row label{font-size:13px}.row .check{display:flex;align-items:center;gap:4px;height:34px}
 #profiles input[type=checkbox]{width:16px;height:16px;padding:0;min-width:0}
+.modules{grid-column:1/-1;min-width:0}
+.modules .actions{align-items:center;margin:4px 0 10px;gap:8px}
+.modules input[type=search]{max-width:260px;flex:1 1 145px}
+.modules input[type=checkbox]{width:16px;height:16px;min-width:0;min-height:0;margin:0;accent-color:#12553f}
+.testgroup{display:grid;grid-template-columns:20px 1fr;gap:8px;border-top:1px solid var(--rule);padding:0 6px}
+.testgroup>input[type=checkbox]{margin-top:10px}
+.testgroup details{border:0;min-width:0}.testgroup summary{padding:8px 0;font-size:14px}
+.testgroup summary span{font-size:13px;font-weight:400;margin-left:5px}
+.suites{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr));gap:5px;max-height:240px;overflow:auto}
+.suites label{display:grid;grid-template-columns:16px 1fr;align-items:center;font:13px var(--mono);padding:5px;background:var(--wash);overflow-wrap:anywhere}
+.suites label:has(:disabled),#testList label:has(:disabled){color:var(--muted)}
 .snapshot{grid-column:span 4;align-self:center}#profiles{margin-bottom:12px}
 [hidden]{display:none!important}label{display:grid;gap:5px;min-width:0}input,select{width:100%;font:14px var(--mono);padding:7px;height:35px}
 #automatic,#notify,#scope{max-width:420px}
@@ -388,6 +417,82 @@ let previous=null;
 $('lock').onclick=()=>location.replace('/admin/');
 window.addEventListener('pagehide',()=>{form.reset();$('manage').reset();$('jobs').hidden=$('options').hidden=true;$('json').textContent='';$('log').textContent='';});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();});
+const labels={wine:'Wine tests',api:'API tests',kernel:'Kernel tests',other:'Other native tests',lab:'Live regressions',apps:'Applications'};
+const groupOf=name=>name.startsWith('lab/')?'lab':name==='kmtest.exe'?'kernel':name.endsWith('_winetest.exe')?'wine':
+  name.endsWith('_apitest.exe')?'api':name.endsWith('.exe')?'other':'apps';
+const on=(rules,name)=>rules.suites[name]??rules.modules[groupOf(name)]??false;
+function modules(box,os,defaults,limit=null,native=null){
+  const keys=Object.keys(labels).filter(k=>k==='lab'?os==='reactos':k==='apps'?os!=='ros-amd64':os!=='w2k3');
+  const rules=structuredClone(defaults||{modules:Object.fromEntries(keys.map(k=>[k,true])),suites:{}});
+  box.replaceChildren();
+  box.rules=rules;
+  const arch=os==='ros-amd64'?'amd64':'i386';
+  const names=new Set(native||Object.entries(index.versions).filter(([id])=>id.endsWith('/'+arch))
+    .flatMap(([,hash])=>index.lists[hash].map(n=>n.split(':')[0])));
+  if(os==='reactos')for(const n of ['kernel','links','native','performance','platform','services'])names.add('lab/'+n);
+  if(!limit)Object.keys(rules.suites).forEach(n=>names.add(n));
+  for(const [name,installed] of Object.entries(index.apps))if(installed||os!=='w2k3')names.add(name);
+  const bar=document.createElement('div'), search=document.createElement('input');
+  bar.className='actions';search.type='search';search.placeholder='Find a suite';search.setAttribute('aria-label','Find a suite');
+  const groups=[];
+  for(const [caption,value] of [['Select all',true],['Clear all',false]]){
+    const button=document.createElement('button');button.type='button';button.textContent=caption;
+    button.onclick=()=>groups.forEach(g=>g.set(value));bar.append(button);
+  }
+  bar.append(search);box.append(bar);
+  for(const key of keys){
+    const line=document.createElement('div'), toggle=document.createElement('input'), section=document.createElement('details');
+    const title=document.createElement('summary'), count=document.createElement('span'), list=document.createElement('div');
+    line.className='testgroup';list.className='suites';count.className='quiet';
+    toggle.type='checkbox';toggle.setAttribute('aria-label',labels[key]);title.append(labels[key],' ',count);
+    section.append(title,list);line.append(toggle,section);box.append(line);
+    const options=[];
+    const refresh=()=>{
+      let n=0;
+      for(const {name,check} of options){check.checked=on(rules,name);if(check.checked)n++}
+      const selectable=options.filter(x=>!x.check.disabled);
+      toggle.checked=limit&&!limit.modules[key]?n>0:rules.modules[key];
+      toggle.indeterminate=selectable.some(x=>x.check.checked!==toggle.checked);
+      toggle.disabled=!!limit&&!limit.modules[key]&&!selectable.length;
+      count.textContent=options.length?n+' / '+options.length+' suites':'No known suites';
+      if(toggle.disabled)count.textContent+=' · Locked';
+      else if(limit&&selectable.length<options.length)count.textContent+=' · '+(options.length-selectable.length)+' locked';
+      else if(toggle.indeterminate)count.textContent+=rules.modules[key]?' · New suites on':' · New suites off';
+    };
+    const set=value=>{
+      rules.modules[key]=value&&(!limit||limit.modules[key]);
+      for(const name of new Set([...Object.keys(rules.suites),...options.map(x=>x.name)])){
+        if(groupOf(name)!==key)continue;
+        const wanted=value&&(!limit||on(limit,name));
+        if(wanted===rules.modules[key])delete rules.suites[name];
+        else rules.suites[name]=wanted;
+      }
+      refresh();
+    };
+    toggle.onchange=()=>set(toggle.checked);
+    for(const name of [...names].sort()){
+      if(groupOf(name)!==key)continue;
+      const label=document.createElement('label'), check=document.createElement('input');
+      check.type='checkbox';check.disabled=!!limit&&!on(limit,name);
+      check.onchange=()=>{
+        if(check.checked===rules.modules[key])delete rules.suites[name];
+        else rules.suites[name]=check.checked;
+        refresh();
+      };
+      label.append(check,name+(check.disabled?' · Locked':''));list.append(label);
+      options.push({name,check,label});
+    }
+    groups.push({line,section,options,set});refresh();
+  }
+  search.oninput=()=>{
+    const term=search.value.trim().toLowerCase();
+    for(const g of groups){
+      for(const x of g.options)x.label.hidden=!x.name.toLowerCase().includes(term);
+      g.line.hidden=!!term&&!g.options.some(x=>!x.label.hidden);
+      g.section.open=!!term&&!g.line.hidden;
+    }
+  };
+}
 function choices(selected=automatic.value){
   const list=[new Option('Pause queue','')];
   for(const row of rows()){
@@ -411,6 +516,9 @@ function add(name='',target={}){
   field(row,'id').value=name;
   field(row,'os').value=target.os||'reactos';
   field(row,'enabled').checked=Boolean(target.enabled);
+  const box=row.querySelector('.rules'), os=field(row,'os');
+  modules(box,os.value,target.tests);
+  os.onchange=()=>modules(box,os.value);
   field(row,'snapshot_policy').value=target.snapshot_policy||'golden';
   for(const [key,value] of Object.entries({cpus:1,memory_mb:1024,scratch_mib:512}))
     field(row,key).value=target[key]??value;
@@ -440,6 +548,7 @@ function readSettings(){
       t.snapshot_policy=field(row,'snapshot_policy').value;
       for(const key of hardware)t[key]=field(row,key).valueAsNumber;
     }
+    t.tests=row.querySelector('.rules').rules;
     settings.targets[name]=t;
   }
   return settings;
@@ -482,7 +591,7 @@ function filterTests(){
 }
 $('filter').oninput=$('suite').onchange=$('testList').onchange=filterTests;
 for(const id of ['include','exclude'])$(id).onclick=()=>{
-  for(const input of tests)if(!input.parentElement.hidden)input.checked=id==='include';
+  for(const input of tests)if(!input.parentElement.hidden&&!input.disabled)input.checked=id==='include';
   filterTests();
 };
 function catalog(){
@@ -490,21 +599,31 @@ function catalog(){
   const arch=profiles[target.value]?.os==='ros-amd64'?'amd64':'i386';
   digest=index.versions[sha+'/'+arch];
   const names=index.lists[digest]||[];
-  scope.options[1].disabled=!names.length;
-  if(!names.length)scope.value='all';
-  $('coverage').textContent=names.length?names.length+' visible cases · '+sha+' · '+arch:
-    'No catalog for this revision and target yet. Run the full build to discover its tests.';
+  const profile=profiles[target.value], rules=profile?.tests;
+  const eligible=rules?names.filter(n=>on(rules,n.split(':')[0])).length:0;
+  scope.options[1].disabled=!eligible;
+  const apps=rules&&Object.keys(index.apps).some(n=>on(rules,n));
+  scope.options[2].disabled=!apps;
+  scope.options[3].disabled=!profile;
+  if(scope.selectedOptions[0]?.disabled)scope.value='all';
+  $('coverage').textContent=names.length?eligible+' of '+names.length+' native cases enabled'+(apps?' · Apps enabled':''):
+    'No catalog yet. Module defaults apply when the build discovers its suites.';
+  $('jobModules').hidden=scope.value!=='custom';
+  if(scope.value==='custom'){
+    modules($('jobModules'),profile.os,rules,rules,names.length?names.map(n=>n.split(':')[0]):null);
+    $('coverage').textContent+=' Changes apply to this job only. Unlock suites in VM targets.';
+  }
   $('filter').value='';
   $('testList').replaceChildren();
   tests=[];
-  $('picker').hidden=scope.value==='all';
+  $('picker').hidden=scope.value!=='pick';
+  if(scope.value==='apps')$('coverage').textContent='Run Python application cases on the matching offline ReactOS desktop.';
   if($('picker').hidden)return;
   const suites=Array.from(new Set(names.map(n=>n.split(':')[0]))).sort();
   $('suite').replaceChildren(new Option('All suites',''));
   const groups=new Map();
   for(const exe of suites){
-    const label=exe==='kmtest.exe'?'Kernel tests':exe.endsWith('_apitest.exe')?'API tests':
-      exe.endsWith('_winetest.exe')?'Wine tests':'Other native tests';
+    const label=labels[groupOf(exe)];
     if(!groups.has(label)){
       const group=document.createElement('optgroup');group.label=label;
       groups.set(label,group);$('suite').append(group);
@@ -514,7 +633,8 @@ function catalog(){
   const fragment=document.createDocumentFragment();
   for(const name of names){
     const row=document.createElement('label'),input=document.createElement('input');
-    input.type='checkbox';input.value=name;row.append(input,name);fragment.append(row);tests.push(input);
+    input.type='checkbox';input.value=name;input.disabled=!on(rules,name.split(':')[0]);
+    row.append(input,name+(input.disabled?' · Locked':''));fragment.append(row);tests.push(input);
   }
   $('testList').append(fragment);
   filterTests();
@@ -532,7 +652,7 @@ function showAction(){
     $('jobDetails').hidden=!j;
     if(j)$('jobDetails').href='/workers/'+j.id;
     $('jobNote').textContent=!j?'No eligible jobs.':cancel?'Stops only this job and releases its temporary media.':
-      mode==='retry'?'Repeat the original commit, target and test selection.':'Run only failed native cases from this job.';
+      mode==='retry'?'Repeat the original commit, target and test selection.':'Run failed native and Python App cases from this job.';
   };
   parentJob.onchange();
   $('apply').className=cancel?'cancel':'';
@@ -557,7 +677,7 @@ $('manage').onsubmit=async e=>{
   $('jobPass').value='';
   try{
     if(action.value==='start'){
-      let selection='all';
+      let selection=scope.value==='custom'?$('jobModules').rules:scope.value;
       if(scope.value==='pick'){
         const mask=tests.map(i=>i.checked?'1':'0').join('');
         if(!mask.includes('1'))throw Error('Select one or more tests.');
@@ -578,7 +698,8 @@ $('manage').onsubmit=async e=>{
     $('apply').disabled=false;
   }
 };
-function render({settings,runtime,logs,cleanup,active,repository,deployment}){
+function render({settings,runtime,logs,cleanup,active,repository,deployment,catalogs}){
+  index=catalogs;
   $('profiles').replaceChildren();
   for(const [name,target] of Object.entries(settings.targets))add(name,target);
   choices(settings.push_target);

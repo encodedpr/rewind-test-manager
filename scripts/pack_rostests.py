@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vmtest.config import native_settings
-from vmtest.rostests import SMOKE, build_arch, build_identity, catalog, media, pe_header, select_cases, visible_cases
+from vmtest.rostests import NETWORK_CASES, NETWORK_EXE, SMOKE, build_arch, build_identity, catalog, media, pe_header, select_cases, visible_cases
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "guest" / "runner.c"
 
@@ -62,6 +62,24 @@ def remember(record, image):
     with tempfile.NamedTemporaryFile("w", dir=record.parent, delete=False) as handle:
         json.dump(data, handle)
     os.replace(handle.name, record)
+
+
+def verified_packages(apps, manifest):
+    files = {}
+    for line in manifest.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        digest, name, _ = map(str.strip, line.split("|"))
+        path = apps / name
+        if digest == "-" or not path.is_file():
+            continue
+        if path.is_symlink() or path.resolve().parent != apps.resolve() or "=" in name:
+            raise ValueError("Invalid package path")
+        if sha256(path) == digest:
+            files["Apps/" + name] = path
+        else:
+            print("Skipping package with unexpected digest:", name)
+    return files
 
 
 def desktop_assets(apps, media_dir):
@@ -128,7 +146,7 @@ def stamp_cd(iso, date):
 
 
 def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=None, media_dir=None,
-         reuse=False, reproducible=False):
+         reuse=False, reproducible=False, packages=None):
     settings = native_settings()
     arch = settings["arch"]
     if arch != build_arch(stock) or arch != build_arch(tests):
@@ -150,6 +168,7 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
     compiler = settings["compiler"] or compiler
     entries = (stock / "boot/livecd.Debug.lst").read_text().splitlines()
     native = {}
+    probes = []
     if not ahk:
         if stock == tests:
             # The stock list already contains the test files we select below.
@@ -171,7 +190,12 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
             if dest.lower() in occupied:
                 raise ValueError(f"Native test conflicts with CD file: {exe}")
             paths[dest] = Path(drop["path"])
-        for exe in sorted(binaries):
+        if NETWORK_EXE in binaries:
+            if (arch != "i386" or registry["suites"][NETWORK_EXE] != NETWORK_CASES
+                    or "reactos/bin/" + NETWORK_EXE in occupied or NETWORK_EXE in registry["drops"]):
+                raise ValueError("Unexpected Rewind probe catalog or conflicting executable")
+            probes = [LAUNCHER.with_name(n) for n in ("rewind_network.c", "core_udp.c", "core_connectex.c")]
+        for exe in sorted(binaries - {NETWORK_EXE}):
             native["reactos/bin/" + exe] = paths["reactos/bin/" + exe]
         if cases is not None:
             # The LiveCD also supplies helper DLLs, manifests and testdata.
@@ -192,11 +216,13 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         entry, = [line for line in boot if line.startswith(f"loader/{file}=")]
         entries.append(entry)
     sources = [LAUNCHER.with_name(f) for f in ("ui.c", "clipboard.c", "windows.c", "applications.c")] if ahk else [LAUNCHER]
-    assets = desktop_assets(apps, media_dir) if ahk else {}
+    assets = desktop_assets(None if packages else apps, media_dir) if ahk else {}
+    if packages:
+        assets.update(verified_packages(apps, packages))
     if reuse:
         out.mkdir(parents=True, exist_ok=True)
         inputs = {**native, **assets, "packer": Path(__file__), "mkisofs": mkisofs}
-        inputs.update({p.name: p for p in sources})
+        inputs.update({p.name: p for p in sources + probes})
         if ahk:
             inputs["title.c"] = LAUNCHER.with_name("title.c")
         recipe = [arch, compiler, os_id, tests_id, commit, settings["baud"], ahk, all_visible]
@@ -211,8 +237,15 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         out = Path(tempfile.mkdtemp(prefix="desktop-" if ahk else "native-", dir=out))
     else:
         out.mkdir()
+    if probes:
+        header = "static const char *cases[] = {" + ", ".join(map(json.dumps, NETWORK_CASES)) + ", NULL};"
+        (out / "network_cases.h").write_text(header, encoding="ascii")
+        binary = out / NETWORK_EXE
+        subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", "-Wl,--no-insert-timestamp",
+                        "-I", out, "-o", binary, *probes, "-lws2_32"], check=True)
+        native["reactos/bin/" + NETWORK_EXE] = binary
     runner = out / "runner.exe"
-    if reproducible and (not all_visible or ahk or reuse):
+    if reproducible and (not (all_visible or ahk) or reuse):
         raise ValueError("Reproducible packaging requires a fresh native dispatch CD")
     if not ahk:
         lines = [f"#define VMTEST_TIMEOUT_MS {settings['guest_timeout_s'] * 1000}UL",
@@ -249,7 +282,7 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
              "reactos/bin/" + tag: out / tag}
     if reproducible:
         date = datetime.strptime(os_id[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
-        for path in files.values():
+        for path in [*files.values(), *([binary] if probes else [])]:
             os.utime(path, (date.timestamp(), date.timestamp()))
     files.update(native)
     if ahk:
@@ -261,8 +294,11 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
             key = "Apps/" + name
             if key not in assets:
                 subprocess.run([compiler, "-Os", "-mwindows", "-Wall", "-Wextra",
+                                *(["-Wl,--no-insert-timestamp"] if reproducible else []),
                                 *(["-DLITE"] if suffix else []), "-o", out / name, title_source], check=True)
                 assets[key] = out / name
+                if reproducible:
+                    os.utime(assets[key], (date.timestamp(), date.timestamp()))
     entries.extend(f"reactos/{key}={path.as_posix()}" for key, path in assets.items())
     entries.extend(f"{key}={path.as_posix()}" for key, path in files.items())
     manifest = out / "live.lst"
@@ -276,7 +312,7 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
     if reproducible:
         stamp_cd(iso, date)
     hashes = {}
-    for path in [*files.values(), *sources, iso, *([] if ahk else [out / "cases.h"])]:
+    for path in [*files.values(), *sources, *probes, iso, *([] if ahk else [out / "cases.h"])]:
         with path.open("rb") as f:
             hashes[path.name] = hashlib.file_digest(f, "sha256").hexdigest()
     record = dict(arch=arch, reactos=os_id, tests=tests_id, reactos_commit=commit, sha256=hashes)
@@ -308,6 +344,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ahk", action="store_true", help="Build the Python-controlled desktop test CD")
     parser.add_argument("--apps", type=Path, help="Private directory of guest application packages")
+    parser.add_argument("--packages", type=Path, help="Only include checksum-verified application installers")
     parser.add_argument("--media", type=Path, help="Private directory of guest test inputs")
     parser.add_argument("--case", action="append", dest="cases", help="Select executable.exe:case (repeatable)")
     parser.add_argument("--all-visible", action="store_true", help="Wait for pytest to select visible cases by ID")
@@ -317,10 +354,12 @@ if __name__ == "__main__":
     parser.add_argument("tests", type=Path, nargs="?")
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
+    if args.packages and not args.apps:
+        parser.error("--packages requires --apps")
     if (args.apps or args.media) and not args.ahk:
         parser.error("--apps and --media require --ahk")
     if args.ahk == bool(args.tests) or sum(map(bool, (args.ahk, args.cases, args.all_visible))) > 1:
         parser.error("use STOCK TESTS OUT for native tests or --ahk STOCK OUT for desktop tests")
     pack(args.stock.resolve(), (args.tests or args.stock).resolve(), args.out.resolve(), ahk=args.ahk,
          cases=args.cases, all_visible=args.all_visible, apps=args.apps, media_dir=args.media, reuse=args.reuse,
-         reproducible=args.reproducible)
+         reproducible=args.reproducible, packages=args.packages)

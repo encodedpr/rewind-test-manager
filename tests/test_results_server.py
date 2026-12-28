@@ -107,6 +107,7 @@ def test_history_reuses_unchanged_results_and_refreshes_on_edit_or_removal(viewe
 
 def test_history_does_not_wait_for_worker_status(viewer):
     page = viewer("/")[1]
+    assert b'class="home" href="index.html"' in page
     assert b"/api/jobs" not in page.split(b"const $=id=>")[0]
     assert b"fetch('/api/jobs'" in page
 
@@ -146,6 +147,32 @@ def test_site_excludes_host_checks_from_saved_reports_and_direct_links(viewer, t
     for url in ("part-001.html", "case-0001.html", "case-0001.json"):
         assert viewer(base + url)[0] == 404
     assert (folder / "summary.json").read_bytes() == original
+
+
+def test_archived_pages_gain_navigation_without_rewriting_evidence(viewer, tmp_path):
+    from datetime import datetime, timezone
+    from vmtest.html_report import WORDMARK
+    from vmtest.report import RunSummary, write_reports
+
+    folder = tmp_path / "run-global-archive"
+    folder.mkdir()
+    row = dict(id=1, module="Networking", suite="Winsock", test="test_bind",
+               nodeid="test_socket.py::test_bind", target="reactos", outcome="failed",
+               snapshot_kind="lab", duration_s=1, source_run="run-one", source_id=1)
+    start = datetime.now(timezone.utc)
+    data = RunSummary.summarize([row], [], start, 1, 1)
+    data["sessions"] = {"run-one": dict(started_utc=start.isoformat(), duration_s=1)}
+    write_reports(folder, data)
+    for name in ("summary.html", "part-001.html", "case-0001.html"):
+        archive = (f'<style></style><body><header>{WORDMARK}<nav><a href="part-001.html">All tests</a>'
+                   '</nav></header><main><h1>bind</h1><pre>case evidence</pre></main>').encode()
+        (folder / name).write_bytes(archive)
+        status, page = viewer(f"/{folder.name}/{name}")
+        assert status == 200 and (folder / name).read_bytes() == archive
+        assert b'class="home" href="../index.html"' in page
+        assert b'aria-label="Breadcrumb"' in page and b'aria-current="page"' in page
+    assert b'part-001.html#module=Networking&amp;suite=Winsock' in page
+    assert page.endswith(b'<pre>case evidence</pre></main>')
 
 
 def test_site_progress_counts_guest_cases_even_when_pytest_drives_them(viewer, tmp_path):

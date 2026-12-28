@@ -9,6 +9,89 @@ from pathlib import Path
 from . import worker_view
 
 
+NATIVE_MODULES = ("wine", "api", "kernel", "other")
+
+
+LAB_SUITES = ("lab/kernel", "lab/links", "lab/native", "lab/performance", "lab/platform", "lab/services")
+
+
+def lab_suites(tests):
+    return [name for name in LAB_SUITES if enabled(tests, name)]
+
+
+def default_tests(os_id, apps=True):
+    modules = {} if os_id == "w2k3" else dict.fromkeys(NATIVE_MODULES, True)
+    if os_id == "reactos":
+        modules["lab"] = True
+    if os_id != "ros-amd64":
+        modules["apps"] = apps
+    return dict(modules=modules, suites={})
+
+
+def app_catalog():
+    return json.loads(Path(__file__).with_name("applications").joinpath("catalog.json").read_bytes())["suites"]
+
+
+def module(name):
+    if name in LAB_SUITES:
+        return "lab"
+    if name == "kmtest.exe":
+        return "kernel"
+    if name.endswith("_winetest.exe"):
+        return "wine"
+    if name.endswith("_apitest.exe"):
+        return "api"
+    return "other" if name.endswith(".exe") else "apps"
+
+
+def enabled(tests, name):
+    return tests["suites"].get(name, tests["modules"].get(module(name), False))
+
+
+def app_suites(tests):
+    if "apps" not in tests["modules"]:
+        return []
+    installed = "wine" not in tests["modules"]
+    return [name for name, spec in app_catalog().items()
+            if (not installed or "exe" in spec) and enabled(tests, name)]
+
+
+def native_nodes(tests, cases):
+    return [node(case) for case in cases if enabled(tests, case.partition(":")[0])]
+
+
+def validate_tests(tests, os_id, limit=None):
+    if (not isinstance(tests, dict) or set(tests) != {"modules", "suites"}
+            or not all(isinstance(v, dict) for v in tests.values())):
+        raise ValueError("Expected module and suite settings.")
+    modules, suites = tests["modules"], tests["suites"]
+    expected = default_tests(os_id)["modules"]
+    # Keep old explicit job selections byte-for-byte compatible on retry.
+    if "lab" not in modules:
+        expected.pop("lab", None)
+    if (modules.keys() != expected.keys() or len(suites) > 1024
+            or any(type(v) is not bool for v in (*modules.values(), *suites.values()))):
+        raise ValueError("Invalid test modules or suite switches.")
+    apps = app_catalog() if "apps" in modules else {}
+    for name in suites:
+        if (module(name) not in modules or
+                (name not in apps and name not in LAB_SUITES and not re.fullmatch(r"\w{1,123}\.exe", name, re.ASCII)) or
+                (os_id == "w2k3" and "exe" not in apps[name])):
+            raise ValueError("Unsupported suite for this target.")
+    if limit and (any(on and not limit["modules"].get(k, False) for k, on in modules.items()) or
+                  any(enabled(tests, k) and not enabled(limit, k) for k in suites.keys() | limit["suites"].keys())):
+        raise ValueError("Selection includes locked tests. Edit the target first.")
+    if not (any(modules.get(k) for k in NATIVE_MODULES) or app_suites(tests) or lab_suites(tests)):
+        raise ValueError("Select at least one module or suite.")
+    return tests
+
+
+def app_class(name):
+    if name in ("ReactOS/clipboard", "ReactOS/Paint"):
+        return "TestClipboard" if name == "ReactOS/clipboard" else "TestPaint"
+    return "Test_" + re.sub(r"\W+", "_", name.replace("+", "Plus"))
+
+
 def suite_id(exe):
     # Preserve pytest IDs from the first two suites.
     stable = {"kernel32_winetest.exe": "TestKernel32Wine", "kernel32_apitest.exe": "TestKernel32API"}
@@ -55,27 +138,30 @@ def catalogs(builds):
     return dict(versions=versions, lists=lists)
 
 
-def failures(results, key, sha, arch):
+def failures(results, key, sha, arch, *, apps=False):
     target = "reactos-amd64" if arch == "amd64" else "reactos"
-    for path in results.glob("run-*/workers.json"):
+    marker = "app-job.json" if apps else "workers.json"
+    for path in results.glob("run-*/" + marker):
         if not worker_view._safe(results, path.relative_to(results)):
             continue
         vm = json.loads(path.read_bytes())
-        if vm.get("job_id") != key or vm.get("arch") != arch:
+        if vm.get("job_id") != key or (vm.get("sha") != sha if apps else vm.get("arch") != arch):
             continue
         report = worker_view._safe(results, path.parent.name + "/summary.json")
         if not report:
             continue
         failed = []
         for case in json.loads(report.read_bytes())["cases"]:
-            if not case.get("native_selected") or case["outcome"] != "failed":
+            if not case.get("application" if apps else "native_selected") or case["outcome"] != "failed":
                 continue
             if case.get("job_id") != key or case.get("target") != target or case.get("reactos_commit") != sha:
                 raise ValueError("Failure report belongs to another job or commit.")
+            if apps and not re.fullmatch(r"tests/test_ahk\.py::Test\w+::test_\w+", case["nodeid"]):
+                raise ValueError("Invalid Python App test ID.")
             failed.append(case["nodeid"])
         if failed:
             return failed
-    raise ValueError("No matching failed native tests in this job.")
+    return []
 
 
 def command(root, results, repository, cfg, index, request, write):
@@ -114,25 +200,60 @@ def command(root, results, repository, cfg, index, request, write):
         raise ValueError("The original target architecture is unavailable.")
     digest = index["versions"].get(sha + "/" + arch)
     visible = index["lists"].get(digest, [])
+    apps_only = record.get("apps_only", False) if action == "retry" else False
+    app_nodes = record.get("app_nodes") if action == "retry" else None
+    limit = target["tests"]
+    tests = limit
     if action == "start":
         choice = request["selection"]
         nodes = None
-        if choice != "all":
-            if not isinstance(choice, dict) or choice.get("digest") != digest or not digest:
+        if choice == "apps":
+            apps_only = True
+        elif isinstance(choice, dict) and "modules" in choice:
+            tests = validate_tests(choice, target["os"], limit)
+        elif choice != "all":
+            if (not isinstance(choice, dict) or set(choice) != {"digest", "mask"}
+                    or choice.get("digest") != digest or not digest):
                 raise ValueError("Reload the test list for this commit.")
             mask = choice.get("mask")
             if not isinstance(mask, str) or len(mask) != len(visible) or not re.fullmatch("[01]+", mask):
                 raise ValueError("Invalid test selection.")
             nodes = [node(c) for c, bit in zip(visible, mask) if bit == "1"]
     elif action == "failed":
-        nodes = failures(results, key, sha, arch)
+        nodes = failures(results, key, sha, arch) or None
+        app_nodes = failures(results, key, sha, arch, apps=True) if arch == "i386" else None
+        if not nodes and not app_nodes:
+            raise ValueError("No matching failed tests in this job.")
+        apps_only = not nodes
     else:
         nodes = record.get("nodes")
+        if not nodes and not app_nodes:
+            tests = validate_tests(original.get("tests") or record.get("tests") or limit, target["os"], limit)
+    if apps_only or app_nodes:
+        allowed = {app_class(name) for name in app_suites(tests)}
+        if not allowed:
+            raise ValueError("Enable Apps on the i386 profile first.")
+        if any(n.split("::")[1] not in allowed for n in app_nodes or []):
+            raise ValueError("Selection includes locked App suites. Edit the target first.")
     if nodes is not None:
         nodes = selected_nodes(nodes, visible)
+        if not set(nodes).issubset(native_nodes(tests, visible)):
+            raise ValueError("Selection includes locked native suites. Edit the target first.")
+    elif visible and not native_nodes(tests, visible) and not app_suites(tests) and not lab_suites(tests):
+        raise ValueError("No matching suites in this build.")
     queued = dict(repository=repository, branch=record["branch"], sha=sha, profile=profile, arch=arch,
-                  received=datetime.now(timezone.utc).isoformat(), source=key, action=action, nodes=nodes)
+                  received=datetime.now(timezone.utc).isoformat(), source=key, action=action, nodes=nodes, tests=tests)
+    if apps_only:
+        queued["apps_only"] = True
+    if app_nodes:
+        queued["app_nodes"] = app_nodes
+    if ((action == "start" and isinstance(choice, dict) and "modules" in choice)
+            or (action == "retry" and (record.get("custom") or tests != limit))):
+        queued["custom"] = True
     job = secrets.token_hex(32)
     write(queue / (job + ".json"), json.dumps(queued).encode())
-    count = f"{len(nodes)} tests" if nodes else "full run"
+    size = len(nodes or []) + len(app_nodes or [])
+    count = "custom run" if queued.get("custom") else "target defaults"
+    if size or apps_only:
+        count = f"{size} tests" if size else "Python Apps"
     return dict(id=job, message=f"Queued {count} on {profile} at {sha[:12]}.")

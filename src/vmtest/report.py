@@ -23,6 +23,8 @@ from .config import results_dir, native_settings
 
 
 def _target(item, native=None):
+    if os.getenv("VMTEST_LAB_REVISION") and "lab" in item.fixturenames:
+        return "reactos"
     if "ahk_guest" in item.fixturenames:
         from .applications import installed_settings
         return (installed_settings() or {}).get("target", "reactos")
@@ -92,6 +94,8 @@ class RunSummary:
                 self.cases[item]["application"] = dict(suite=key, case=label, revision=CATALOG["revision"],
                                                    runner=CATALOG["suites"][key]["runner"])
                 self.cases[item]["suite"] = suite_name(self.cases[item])
+                if job := os.environ.get("VMTEST_JOB_ID"):
+                    self.cases[item]["job_id"] = job
         if self.batch:
             self.live._publish()
 
@@ -311,7 +315,7 @@ def snapshot_runs(data):
     # verified desktop in navigation without adding disk evidence to the case.
     desktops = defaultdict(set)
     for row in data["cases"]:
-        if row.get("snapshot_kind") == "installed" and row.get("snapshot_id"):
+        if row.get("snapshot_kind") in ("installed", "LiveCD") and row.get("snapshot_id"):
             desktops[row["source_run"], row["target"]].add(run_key(row))
     groups = defaultdict(list)
     for row in data["cases"]:

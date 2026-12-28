@@ -70,6 +70,10 @@ def _record(folder, data):
         if worker:
             rows[-1]["worker"] = worker
         native = row.get("native") or {}
+        if native.get("counted") and isinstance(native.get("assertions"), dict):
+            counts = native["assertions"]
+            rows[-1]["checks"] = {k:counts[k] for k in ("passed", "executed", "failed", "todo", "skipped")
+                                  if type(counts.get(k)) is int}
         if native.get("counted") and (rate := check_rate(native.get("assertions"))):
             rows[-1]["rate"] = rate
             if native.get("category") == "earlier_failure":
@@ -167,12 +171,12 @@ def index_script(runs=None):
 def index_page(runs=None, *, repository=None, settings=False):
     meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Local run history" if runs is not None else "ReactOS test results")
     body = _BODY.replace("{repository}", escape(repository or ""))
-    links = '<a href="index.html">All runs</a>'
+    links = '<a href="index.html" aria-current="page">All runs</a>'
     if repository:
         links += '<a href="/workers">Workers</a>'
     if settings:
         links += '<a href="/admin/">Settings</a>'
-    return _page(meta, "Test runs", links, body, index_script(runs), _CSS, api=runs is None)
+    return _page(meta, "Test runs", links, body, index_script(runs), _CSS, api=runs is None, index="index.html")
 
 
 def write_index(root: Path):
@@ -230,6 +234,10 @@ label select{display:block;width:100%;margin-top:5px;color:var(--ink);font-weigh
 button:disabled{opacity:.5;cursor:default}
 #outcomes{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:12px 0}
 #outcomes label{margin-left:auto}
+#diff .better{background:#e3f3e8;box-shadow:inset 3px 0 #25754a}
+#diff .worse{background:#fbe8e4;box-shadow:inset 3px 0 #b53827}
+#diff .different{background:#fff2d3;box-shadow:inset 3px 0 #b47518}
+#diff .delta{display:block;margin-top:4px;font-size:13px;font-variant-numeric:tabular-nums}
 #changes{min-width:0;vertical-align:middle;min-height:0;accent-color:var(--green)}
 .listing{overflow-x:auto}
 .listing td{vertical-align:top;padding:11px 10px}
@@ -307,7 +315,7 @@ _BODY = """
 <section id="comparison" hidden>
 <h2>Test comparison</h2>
 <div id="outcomes"><output id="totals" aria-live="polite"></output>
-<label><input type="checkbox" id="changes"> Only changes</label></div>
+<label><input type="checkbox" id="changes"> Only changed results</label></div>
 <div class="listing"><table aria-label="Compared tests">
 <thead><tr><th>Change</th><th>Module / suite / test</th><th>OS</th><th>Baseline</th><th>Compared run</th><th>Time change</th></tr></thead>
 <tbody id="diff"></tbody></table></div>
@@ -343,17 +351,33 @@ function search(run,c,q){
     c.suite?.toLowerCase().replaceAll('-','').includes(q.toLowerCase());
 }
 const bad=s=>s==='failed'||s==='error';
+const metrics=['passed','executed','failed','todo','skipped'];
+function resultDelta(a,b){
+  if(!a||!b)return '';
+  const parts=[];
+  for(const k of metrics){
+    const n=b.checks?.[k]-a.checks?.[k];
+    if(n)parts.push((n>0?'+':'−')+Math.abs(n).toLocaleString()+' '+k);
+  }
+  if(!a.checks && b.checks)return 'Checks reported';
+  if(a.checks && !b.checks)return 'No check totals';
+  return parts.join(' · ');
+}
 function change(a,b){
   if(!a)return 'Added';
   if(!b)return 'Missing';
-  if(a.outcome===b.outcome)return 'Unchanged';
+  if(a.outcome===b.outcome){
+    if(a.rate!==b.rate||!!a.earlierFailure!==!!b.earlierFailure||
+       metrics.some(k=>a.checks?.[k]!==b.checks?.[k]))return 'Results changed';
+    return 'Unchanged';
+  }
   if(a.outcome==='passed'&&bad(b.outcome))return 'Regression';
   if(b.outcome==='passed'&&bad(a.outcome))return 'Recovery';
   return 'Changed';
 }
 function compareRows(before,after){
   const a=new Map(before.map(c=>[matchId(c),c])), b=new Map(after.map(c=>[matchId(c),c]));
-  const order=['Regression','Recovery','Changed','Added','Missing','Unchanged'];
+  const order=['Regression','Recovery','Results changed','Changed','Added','Missing','Unchanged'];
   return unique([...a.keys(),...b.keys()]).map(key=>{
     const old=a.get(key), now=b.get(key);
     return {old,now,status:change(old,now)};
@@ -493,6 +517,14 @@ function renderDiff(a,b,match){
     cell(tr,c.target==="unselected"?"No target selected":c.target);
     for(const [run,row] of [[a,old],[b,now]]){
       const td=cell(tr,row?link((run.folder||run.id)+'/'+row.page,row.outcome.replace('_',' ')):'Absent');
+      if(run===b&&status!=='Unchanged'){
+        const failures=now?.checks?.failed-old?.checks?.failed;
+        const tone=status==='Regression'?'worse':status==='Recovery'?'better':
+          failures>0?'worse':failures<0?'better':'different';
+        td.classList.add(tone);
+        const delta=resultDelta(old,now);
+        if(delta)td.append(element('strong',delta,'delta'));
+      }
       if(row){
         td.classList.add('runner');
         if(row.rate)td.append(element('small',checksLabel(row,row.rate),'checks'));

@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 import pytest
-from vmtest import applications
+from vmtest import applications, job_control
 from vmtest.config import native_settings
 from vmtest.live import guest_description
 
@@ -17,6 +17,8 @@ def desktop_baseline(request):
     digest = applications.media_manifest(image)["sha256"][image.name]
     frozen = applications.desktop_config().get("desktop", {}).get("baseline")
     root = request.config.pluginmanager.get_plugin("vmtest-results").directory / "desktop"
+    if private := os.getenv("VMTEST_DESKTOP_WORK"):
+        root = Path(private)
     root.mkdir()
     with desktop(image, root, digest, installed=applications.installed_settings(),
                  snapshot=True, baseline=frozen) as baseline:
@@ -161,7 +163,7 @@ def _port(key, label):
 for _key, _suite in applications.CATALOG["suites"].items():
     if _key in ("ReactOS/clipboard", "ReactOS/Paint"):
         continue
-    _name = "Test_" + re.sub(r"\W+", "_", _key.replace("+", "Plus"))
+    _name = job_control.app_class(_key)
     _methods = {"test_" + re.sub(r"\W+", "_", label): _port(_key, label)
                 for label in _suite["cases"]}
     globals()[_name] = type(_name, (), _methods)

@@ -298,12 +298,14 @@ class LiveProgress:
         body = header + "".join(table) + '</table></div>'
         if batch_status:
             body += f'<small>{escape(batch_status)}</small>'
-        links = '<span>Live progress</span>'
+        links = '<span role="status">Live progress</span>'
         if done:
             title = "Global summary" if batch_status else "Run summary"
             links = f'<a href="summary.html">{title}</a>' if not (self.root / "progress.stopped").exists() else 'Stopped'
         meta = dict(run_id=self.root.name, started_utc=datetime.now(timezone.utc).isoformat())
-        return _page(meta, "Test status", links, body, _SCRIPT + ("" if done else _REFRESH), _STYLE, api=True)
+        trail = ('<nav class="trail" aria-label="Breadcrumb"><a href="../index.html">All runs</a>'
+                 '<span aria-current="page">Test progress</span></nav>')
+        return _page(meta, "Test status", links, trail + body, _SCRIPT + ("" if done else _REFRESH), _STYLE, api=True)
 
     def _publish(self, done=False, *, batch_status=""):
         if self.batch:

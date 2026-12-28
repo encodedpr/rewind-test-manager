@@ -321,7 +321,7 @@ def boot_tests(iso, directory, *, ui_port=None, expected_sha256=None, dispatch=F
     frames = directory / "frames.bin"
     if not ui_port:
         frames.touch(exist_ok=False)
-    slot = vm_slot(cfg["max_parallel"], cfg["vboxmanage"], cfg["slot_wait_s"], cfg["slot_poll_s"])
+    slot = vm_slot(cfg["max_parallel"], cfg["vboxmanage"], cfg["slot_wait_s"], cfg["slot_poll_s"], cfg.get("pool_events"))
     with slot as spawned, (directory / "qemu.log").open("xb") as log, subprocess.Popen(
             cmd, cwd=directory, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:

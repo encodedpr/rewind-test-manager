@@ -86,6 +86,8 @@ def test_settings_access(tmp_path, monkeypatch):
             changed = dict(current, workers=3, case_timeout_s=125, workspace="build/jobs-new")
             changed["targets"] = {"small": dict(current["targets"]["reactos"], memory_mb=512)}
             changed["push_target"] = "small"
+            changed["targets"]["small"]["tests"] = dict(current["targets"]["reactos"]["tests"],
+                suites={f"demo{i}_apitest.exe":False for i in range(200)})
             edit = dict(login, settings=changed, previous=current)
             assert request(url, dict(edit, password="wrong"), **headers)[0] == 403
             assert request(url, dict(edit, settings=dict(changed, mirror="../private")), **headers)[0] == 400
@@ -145,3 +147,17 @@ def test_snapshot_policy_is_per_native_profile():
         admin.validate(cfg)
     del native["snapshot_policy"]
     assert admin.upgrade(cfg, "i386")["targets"]["reactos"]["snapshot_policy"] == "golden"
+
+
+def test_apps_default_on_only_for_reactos_i386():
+    from vmtest import admin
+    cfg = admin.defaults()
+    target = cfg["targets"]["reactos"]
+    assert target.pop("tests")["modules"]["apps"] is True
+    target["apps"] = False
+    admin.validate(admin.upgrade(cfg, "i386"))
+    assert target["tests"]["modules"]["apps"] is False
+    assert cfg["targets"]["w2k3"]["tests"]["modules"] == {"apps":True}
+    cfg["targets"]["ros-amd64"]["tests"]["modules"]["apps"] = True
+    with pytest.raises(ValueError):
+        admin.validate(cfg)

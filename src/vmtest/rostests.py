@@ -9,6 +9,9 @@ import subprocess
 from pathlib import Path
 
 INDEX = Path(__file__).with_name("rostests.json")
+NETWORK_EXE = "rewind_network.exe"
+NETWORK_CASES = ["CORE_17174", "CORE_17174_refusal", "CORE_17521", "CORE_17521_no_peer",
+                 "CORE_17521_async", "CORE_17526_send", "CORE_17526_recv", "CORE_17526_short"]
 SMOKE = ["kernel32_winetest.exe:version", "kernel32_apitest.exe:GetCurrentDirectory"]
 
 
@@ -255,6 +258,10 @@ def generate(build):
         suites[exe] = names
     # Retain the order of the original two-case CD.
     first = {exe: suites[exe] for exe, _ in (case.split(":") for case in SMOKE)}
+    if arch == "i386":
+        if any(name.lower() == NETWORK_EXE for name in suites):
+            raise ValueError("ReactOS suite conflicts with Rewind networking probes")
+        first[NETWORK_EXE] = NETWORK_CASES
     return {"build": version, "reactos_commit": commit, "arch": arch, "suites": {**first, **suites}}
 
 

@@ -134,7 +134,7 @@ report:
         closesocket(rx);
     ok = sent == 8 && received == 8 && address_ok && !memcmp(data, payload, 8);
     if (variant == 2)
-        ok = sent == 8 && received == -1 && recv_err == WSAEMSGSIZE;
+        ok = sent == 8 && received == -1 && recv_err == WSAEMSGSIZE && address_ok;
     status = setup_err ? "SETUP_ERROR" : !control_ok || (!variant && !ok) ? "CONTROL_ERROR" :
              ok ? "PASS" : "FAIL";
     printf("UDP case=%s status=%s setup_err=%d sent=%d send_err=%d received=%d recv_err=%d peer=%d data=",
@@ -148,6 +148,39 @@ report:
     return ok;
 }
 
+static int no_peer(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int result, error;
+    if (s == INVALID_SOCKET)
+        return 0;
+    result = sendto(s, "x", 1, 0, NULL, 0);
+    error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
+    printf("UDP case=no_peer sent=%d send_err=%d\n", result, error);
+    closesocket(s);
+    return result == SOCKET_ERROR && error == WSAENOTCONN;
+}
+
+int rewind_udp(const char *name)
+{
+    if (!strcmp(name, "CORE_17521"))
+        return probe("sendto_control", CONNECTED_SEND, 0, 1) &&
+               probe("sendto_null", CONNECTED_SEND, 1, 1);
+    if (!strcmp(name, "CORE_17521_no_peer"))
+        return no_peer();
+    if (!strcmp(name, "CORE_17521_async"))
+        return probe("async_null", ASYNC_SEND, 1, 1);
+    if (!strcmp(name, "CORE_17526_send"))
+        return probe("wsasendto_control", VECTOR_SEND, 0, 1) &&
+               probe("wsasendto_multi", VECTOR_SEND, 1, 1);
+    if (!strcmp(name, "CORE_17526_recv"))
+        return probe("wsarecvfrom_control", VECTOR_RECV, 0, 1) &&
+               probe("wsarecvfrom_multi", VECTOR_RECV, 1, 1);
+    if (!strcmp(name, "CORE_17526_short"))
+        return probe("wsarecvfrom_short", VECTOR_RECV, 2, 1);
+    return 0;
+}
+
 void core_udp(void)
 {
     int control = probe("sendto_control", CONNECTED_SEND, 0, 1);
@@ -157,13 +190,6 @@ void core_udp(void)
     control = probe("wsarecvfrom_control", VECTOR_RECV, 0, 1);
     probe("wsarecvfrom_multi", VECTOR_RECV, 1, control);
     probe("wsarecvfrom_short", VECTOR_RECV, 2, control);
-    SOCKET unconnected = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (unconnected != INVALID_SOCKET)
-    {
-        int result = sendto(unconnected, "x", 1, 0, NULL, 0);
-        int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
-        printf("UDP case=no_peer sent=%d send_err=%d\n", result, error);
-        closesocket(unconnected);
-    }
+    no_peer();
     probe("async_null", ASYNC_SEND, 1, 1);
 }

@@ -1,4 +1,5 @@
 """Process signed push receipts sequentially from the deployment root."""
+from contextlib import nullcontext
 import hashlib
 import hmac
 import http.client
@@ -13,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from vmtest import admin
-from vmtest.hv.slots import running_vms
+from vmtest import admin, job_control
+from vmtest.hv.slots import running_vms, slot_server
 from vmtest.results_server import validate_repository
 
 
@@ -22,11 +23,13 @@ class Cancelled(Exception):
     pass
 
 
-def execute(args, *, cancel, **options):
+def execute(args, *, cancel, capacity=None, lab_socket=None, **options):
     """Only the child process group for this job can be stopped."""
     if cancel.exists():
         raise Cancelled
-    with subprocess.Popen(args, start_new_session=True, **options) as process:
+    gate = slot_server(*capacity) if capacity else nullcontext()
+    lab_gate = slot_server(lab_socket, *capacity[1:], lab=True) if lab_socket else nullcontext()
+    with gate, lab_gate, subprocess.Popen(args, start_new_session=True, **options) as process:
         while True:
             try:
                 code = process.wait(timeout=1)
@@ -234,6 +237,19 @@ def main():
                 update("Target changed - run failed")
                 continue
             cfg.update(target)
+        apps_only = job.get("apps_only") is True
+        policy = cfg.get("tests")
+        if policy and job.get("tests"):
+            try:
+                policy = job_control.validate_tests(job["tests"], cfg["os"], policy)
+            except ValueError:
+                update("Test selection locked or unavailable - run failed")
+                continue
+        apps = bool(policy and receipt.parent != manual and (job.get("nodes") is None or job.get("app_nodes"))
+                    and job_control.app_suites(policy))
+        if (apps_only or job.get("app_nodes")) and not apps:
+            update("Apps unavailable - run failed")
+            continue
         workspace = cfg.get("workspace", "build/jobs")
         mirror = cfg.get("mirror", "reactos.git")
         builds = root / build_root(arch, workspace)
@@ -243,13 +259,13 @@ def main():
         if builds.resolve() != builds or (root / mirror).resolve() != root / mirror:
             raise ValueError("Refusing linked work directory")
         with Path("logs", receipt.stem + ".log").open("ab") as log:
-            def run(*args):
-                execute(list(args), cancel=cancel, stdout=log, stderr=subprocess.STDOUT)
+            def run(*args, capacity=None, lab_socket=None):
+                execute(list(args), cancel=cancel, capacity=capacity, lab_socket=lab_socket, stdout=log, stderr=subprocess.STDOUT)
 
             phase = "Preparation"
             key = receipt.stem
             admin.write(status.with_suffix(".profile.json"),
-                        json.dumps(dict(profile=selected, arch=arch, snapshot_policy=cfg.get("snapshot_policy", "golden"))).encode())
+                        json.dumps(dict(profile=selected, arch=arch, tests=policy, apps=apps, snapshot_policy=cfg.get("snapshot_policy", "golden"))).encode())
             with marker.open("x", encoding="ascii") as stream:
                 stream.write(f"{key} {sha} {arch} {workspace}")
             try:
@@ -267,6 +283,11 @@ def main():
                                VMTEST_WORKSPACE=workspace, VMTEST_MIRROR=mirror, VMTEST_JOB_PROFILE=str(profile))
                     mounts = ["-v", f"{profile}:/native.toml:ro", "-e", "VMTEST_JOB_PROFILE=/native.toml"]
                 selection = []
+                if policy:
+                    rules = scratch / "test-policy.json"
+                    rules.write_text(json.dumps(policy), encoding="ascii")
+                    mounts.extend(["-v", f"{rules}:/test-policy.json:ro"])
+                    selection.extend(["--test-policy", "/test-policy.json"])
                 if cfg.get("snapshot_policy", "golden") == "golden":
                     # The builder cannot write the private VM state. Mount only this build.
                     cache = root / "snapshots" / (selected or "default") / arch / sha
@@ -292,9 +313,72 @@ def main():
                         execute(["bash", "build/build.sh", sha, "full", key], cancel=cancel,
                                 stdout=output, stderr=subprocess.STDOUT, env=env)
                 publish_subjects(mirror, [sha])
+                runner = freeze_runner(root, scratch)
+                work = scratch / "work"
+                work.mkdir()
+                memory = f"{cfg['test_memory']}g" if cfg else os.getenv("VMTEST_TEST_MEMORY", "8g")
+                cpus = str(cfg.get("test_cpus", os.getenv("VMTEST_TEST_CPUS", "6")))
+                image = os.getenv("VMTEST_BUILDER_IMAGE", "ros-vm-builder:i386")
+                sandbox = ["docker", "run", "--rm", "--init", "--label", "vmtest.job=" + key,
+                           "--network=none", "--read-only", f"--user={uid}:{gid}",
+                           "--security-opt=no-new-privileges", "--cap-drop=ALL", "--cpus=" + cpus,
+                           f"--memory={memory}", f"--memory-swap={memory}", "--pids-limit=512",
+                           "-v", f"{runner}:/ci:ro", "-v", f"{work}:/scratch", "-w", "/ci",
+                           "-e", "TMPDIR=/scratch", "-e", "HOME=/scratch"]
+                iso = "/job/cd/rostests.iso"
+                if apps:
+                    phase = "App packaging"
+                    update("Staging Python Apps")
+                    if job.get("app_nodes"):
+                        (work / "app-selection.json").write_text(json.dumps(job["app_nodes"]), encoding="ascii")
+                        selection.extend(["--app-selection", "/scratch/app-selection.json"])
+                    options = root / os.getenv("VMTEST_APP_PROFILE", "private/apps.toml")
+                    if options.is_file():
+                        if options.resolve() != options or not options.is_relative_to(root / "private"):
+                            raise OSError("Expected a private App profile")
+                        mounts.extend(["-v", f"{options}:/apps.toml:ro"])
+                        selection.extend(["--app-settings", "/apps.toml"])
+                    volumes = []
+                    for name in ("Apps", "Media"):
+                        folder = root / os.getenv("VMTEST_" + name.upper() + "_DIR", "private/" + name)
+                        if folder.resolve() != folder or not folder.is_relative_to(root / "private") or folder == root / "private":
+                            raise OSError("Expected a private App input directory")
+                        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        volumes.extend(["-v", f"{folder}:/{name.lower()}:ro"])
+                    build = builds / sha
+                    run(*sandbox, *volumes, "-v", f"{build}:{build}:ro",
+                        "-v", f"{profile}:/native.toml:ro", "-e", "VMTEST_ROSTESTS_CONFIG=/native.toml",
+                        image, "python3", "-B", "scripts/pack_rostests.py", "--ahk", "--reproducible",
+                        "--apps", "/apps", "--media", "/media", "--packages", "/ci/packages.txt",
+                        str(build / "output"), "/scratch/ui")
+                    if apps_only:
+                        iso = "/scratch/ui/ahk.iso"
+                        selection.append("--apps-only")
+                    else:
+                        selection.extend(["--apps-iso", "/scratch/ui/ahk.iso"])
+                lab_socket = None
+                lab = root / os.getenv("VMTEST_LAB_DIR", "private/vmtests")
+                if (arch == "i386" and not apps_only and job.get("nodes") is None
+                        and not job.get("app_nodes") and lab.is_dir()
+                        and (not policy or job_control.lab_suites(policy))):
+                    if lab.resolve() != lab or not lab.is_relative_to(root/"private") or lab == root/"private":
+                        raise OSError("Expected a private live test bundle")
+                    phase = "Checking lab files"
+                    for name in ("suite", "inputs"):
+                        if (lab/name).resolve() != lab/name or not (lab/name).is_dir():
+                            raise OSError("Invalid live test bundle")
+                        subprocess.run(["sha256sum", "--quiet", "-c", name + ".sha256"],
+                                       cwd=lab, check=True, stdout=log, stderr=subprocess.STDOUT)
+                        mounts.extend(["-v", f"{lab/name}:/lab/{name}:ro"])
+                    lab_socket = scratch / "lab"
+                    build = builds / sha
+                    mounts.extend(["-v", f"{lab_socket}:/lab-slots:ro", "-v", f"{build}:{build}:ro",
+                                   "-e", f"VMTEST_LAB_BUILD={build}/output"])
                 phase = "VM check"
                 update("Waiting for a VM slot")
-                while (slots := limit - running_vms(shutil.which("VBoxManage"))) < 1:
+                vbox = shutil.which("VBoxManage")
+                socket_path = scratch / "slots"
+                while running_vms(vbox) >= limit:
                     for _ in range(15):
                         if cancel.exists():
                             raise Cancelled
@@ -304,22 +388,11 @@ def main():
                 phase = "Tests"
                 update("Testing · partial coverage")
                 try:
-                    runner = freeze_runner(root, scratch)
-                    work = scratch / "work"
-                    work.mkdir()
-                    memory = f"{cfg['test_memory']}g" if cfg else os.getenv("VMTEST_TEST_MEMORY", "8g")
-                    cpus = str(cfg.get("test_cpus", os.getenv("VMTEST_TEST_CPUS", "6")))
-                    run("docker", "run", "--rm", "--init", "--label", "vmtest.job=" + key, "--network=none", "--read-only",
-                        f"--user={uid}:{gid}", "--security-opt=no-new-privileges", "--cap-drop=ALL",
-                        "--cpus=" + cpus, f"--memory={memory}",
-                        f"--memory-swap={memory}", "--pids-limit=512",
-                        *mounts, "-v", f"{runner}:/ci:ro", "-v", f"{root}/ci/results:/ci/results",
-                        "-v", f"{builds}/{sha}:/job:ro", "-v", f"{work}:/scratch",
-                        "-e", "TMPDIR=/scratch", "-e", "HOME=/scratch", "-e", f"VMTEST_JOB_ID={receipt.stem}", "-w", "/ci",
-                        os.getenv("VMTEST_BUILDER_IMAGE", "ros-vm-builder:i386"),
-                        "python3", "-u", "-B", "scripts/run_isolated.py",
-                        "/job/cd/rostests.iso", "--catalog", "/job/catalog.json", "--revision", sha,
-                        *selection, "--max-workers", str(limit), "--workers", str(slots))
+                    run(*sandbox, *mounts, "-v", f"{socket_path}:/vm-slots:ro", "-v", f"{root}/ci/results:/ci/results",
+                        "-v", f"{builds}/{sha}:/job:ro", "-e", f"VMTEST_JOB_ID={receipt.stem}",
+                        image, "python3", "-u", "-B", "scripts/run_isolated.py", iso, "--catalog", "/job/catalog.json", "--revision", sha,
+                        *selection, "--slot-socket", "/vm-slots", "--max-workers", str(limit), "--workers", str(limit),
+                        capacity=(socket_path, limit, vbox), lab_socket=lab_socket)
                 except subprocess.CalledProcessError as exc:
                     # pytest returns 1 for completed runs with failures.
                     if exc.returncode != 1 or not (work / "reported").is_file():

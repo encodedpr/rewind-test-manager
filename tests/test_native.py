@@ -532,6 +532,8 @@ def test_build_discovery_uses_linked_table_for_new_suite_names(tmp_path, monkeyp
     monkeypatch.setattr(rostests, "linked_tests", read)
     registry = rostests.generate(tmp_path)
     assert "helper.exe" not in registry["suites"]
+    assert "CORE_17521" in registry["suites"]["rewind_network.exe"]
+    assert "CORE_17174" in registry["suites"]["rewind_network.exe"]
     assert rostests.visible_cases(registry)[-2:] == ["new_suite.exe:first", "new_suite.exe:next"]
 
 
@@ -664,3 +666,18 @@ def test_one_golden_boot_across_workers_and_retry(tmp_path, monkeypatch):
     image.write_bytes(b"changed")
     with pytest.raises(ValueError):
         get()
+
+
+def test_live_network_regressions_follow_suite_policy():
+    from vmtest.html_report import report_group, test_kind
+    from vmtest.job_control import default_tests, native_nodes
+    from vmtest.rostests import NETWORK_CASES, NETWORK_EXE
+    cases = [NETWORK_EXE + ":" + name for name in NETWORK_CASES]
+    policy = default_tests("reactos")
+    assert len(native_nodes(policy, cases)) == 8
+    policy["suites"][NETWORK_EXE] = False
+    assert not native_nodes(policy, cases)
+    for name in NETWORK_CASES:
+        row = dict(module="tests/test_rostests.py", suite="rewind_network", test="test_" + name)
+        assert test_kind(row) == "CORE regressions"
+        assert report_group(row) == ("Networking", "ConnectEx" if "17174" in name else "UDP")

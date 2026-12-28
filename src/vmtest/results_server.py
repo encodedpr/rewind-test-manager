@@ -80,13 +80,25 @@ def _site_report(folder, name):
     if not data or not data.get("cases"):
         return
     if name.startswith("part-"):
-        if any(p["page"] == name and p["target"] == "host" for p in data.get("runs", [])):
+        part = next((p for p in data.get("runs", []) if p["page"] == name), None)
+        if not part:
+            return
+        if part["target"] == "host":
             raise FileNotFoundError
-        return
+        ids = set(part["case_ids"])
+        data = dict(part, cases=[c for c in data["cases"] if c["id"] in ids])
     site = guest_summary(data)
     if site is None:
         raise FileNotFoundError
     if site is data:
+        if name.endswith(".html") and "assertions" in site and "totals" in site:
+            # Older reports get the current navigation without rewriting the archive.
+            with (folder / name).open("rb") as stream:
+                if b'aria-label="Breadcrumb"' in stream.read(32768):
+                    return
+            if site.get("runs"):
+                site = dict(site, runs=[p for _, p, _ in visible_parts(site) if p["target"] != "host"])
+            return _summary(folder, site, case_groups(site))
         return
     if data.get("runs"):
         site["runs"] = [part for _, part, _ in visible_parts(data) if part["target"] != "host"]
@@ -100,6 +112,27 @@ def _site_report(folder, name):
     if name == "summary.md":
         return _markdown(site)
     return _summary(folder, site, case_groups(site))
+
+
+def _archive_navigation(prefix, case):
+    marker = b"<body><header>" + WORDMARK.encode()
+    if marker not in prefix:
+        return prefix
+    prefix = prefix.replace(marker, b"<body><header>" + html_report.wordmark().encode(), 1)
+    prefix = prefix.replace(b"<style>", b"<style>" + html_report._TRAIL_STYLE.encode(), 1)
+    if not case or not {"test", "module", "suite", "run_id"} <= case.keys():
+        return prefix
+    head, start, rest = prefix.partition(b"<main>")
+    parent = re.search(rb'href="(part-\d+|summary)\.html">All tests</a>', head)
+    if not start or not parent:
+        return prefix
+    module, suite = html_report.report_group(case)
+    trail = html_report._trail(case, row=dict(case, module=module, suite=suite),
+                               page=parent[1].decode() + ".html")
+    details, title, body = rest.partition(b"<h1>")
+    if title:
+        details = re.sub(rb'<span class="path">.*?</span>', b"", details, count=1)
+    return head + start + trail.encode() + details + title + body
 
 
 def _site_progress(folder, done):
@@ -192,6 +225,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
     allowed_scripts = " ".join(map(html_report.script_source, scripts))
     # Archived summary and progress scripts from release 37a12a5.
     allowed_scripts += (" 'sha256-efC6hzZhNqCrx4tVTuQmG3JqaAF8wDQ0dCAFTiSM7Pg='"
+                        " 'sha256-tJJ0gD1c+wJuwDaEZWaOGCeK+3yEvfrAVvVPnSYNzd4='"
                         " 'sha256-0Hf77iuO+x55h80B1qPpwKBRew5M5saQWrWyM7kkqFw='")
 
     @lru_cache(maxsize=1)
@@ -231,7 +265,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                 return self.send_error(403)
             size = self.headers.get("Content-Length", "")
             if (self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding")
-                    or not re.fullmatch("[0-9]{1,4}", size) or int(size) > 4096):
+                    or not re.fullmatch("[0-9]{1,6}", size) or int(size) > 128 * 1024):
                 return self.send_error(400)
             try:
                 data = json.loads(self.rfile.read(int(size)))
@@ -376,7 +410,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                         continue
                 meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id=directory)
                 return self._text(_page(meta, "Run artifacts", '<a href="/">All runs</a>',
-                                        '<h1>Run artifacts</h1><ul>' + "".join(links) + "</ul>"))
+                                        '<h1>Run artifacts</h1><ul>' + "".join(links) + "</ul>", index="/index.html"))
             if not _REPORT.fullmatch(path) and name not in _logs(parent):
                 raise FileNotFoundError
             file = _directory(root, parent) / name
@@ -416,7 +450,7 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                     if marker and b"<main>" not in head:
                         head = head.replace(b"ros-vm-tests</title>", PRODUCT.encode() + b"</title>", 1)
                         prefix = head + b"<body><header>" + WORDMARK.encode() + rest
-                    self.wfile.write(prefix)
+                    self.wfile.write(_archive_navigation(prefix, case))
                 shutil.copyfileobj(source, self.wfile)
 
         def log_message(self, *args):

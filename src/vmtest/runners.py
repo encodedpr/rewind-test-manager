@@ -46,6 +46,10 @@ def _manifest(path, worker):
 
 
 def runner_label(row):
+    if row.get("target") == "Live guest":
+        return "External VM suite"
+    if row.get("target") == "Historical replay":
+        return "Offline pytest"
     info = row.get("runner")
     if not info:
         if row["outcome"] in ("skipped", "not_run"):

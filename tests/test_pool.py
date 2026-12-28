@@ -78,3 +78,23 @@ def test_unbootable_worker_does_not_discard_other_guests():
     with pytest.raises(TimeoutError):
         with parallel_cases(range(1), 1, start, lambda vm, item: vm):
             pytest.fail("No guest started")
+
+
+def test_busy_slot_joins_running_pool():
+    from vmtest.hv.pool import parallel_cases
+    first = threading.Event()
+    both = threading.Barrier(2, timeout=2)
+
+    @contextmanager
+    def start(index):
+        if index == 2 and not first.wait(1):
+            raise TimeoutError("waiting on first case")
+        yield index
+
+    def run(vm, case):
+        first.set()
+        both.wait()
+        return vm
+
+    with parallel_cases([0, 1], 2, start, run) as tasks:
+        assert {t.result() for t in tasks.values()} == {1, 2}

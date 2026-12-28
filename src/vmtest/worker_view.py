@@ -246,7 +246,9 @@ def jobs(root, queue, repository, job_id=None, worker=None, case=None):
         elif not terminal(stage) and (queue / (path.stem + ".cancel")).is_file():
             job["stage"] = "Cancelling"
         if record.get("profile"):
-            job.update(profile=record["profile"], selected=len(record.get("nodes") or []), action=record["action"])
+            job.update(profile=record["profile"], selected=len(record.get("nodes") or []) + len(record.get("app_nodes") or []),
+                       scope="Python Apps" if record.get("apps_only") else "Custom" if record.get("custom") else "Target defaults",
+                       action=record["action"])
         _timing(job, timeline, status, path.parent == status / "manual")
         if job_id:
             matches = sorted(_workers(root, job_id, worker, case), key=lambda w: w["started"], reverse=True)
@@ -268,11 +270,11 @@ def jobs(root, queue, repository, job_id=None, worker=None, case=None):
 
 def worker_page(*, settings=False):
     meta = dict(started_utc=datetime.now(timezone.utc).isoformat(), run_id="Native worker history")
-    links = '<a href="/">Test runs</a><a href="/workers">Workers</a>'
+    links = '<a href="/">All runs</a><a href="/workers" aria-current="page">Workers</a>'
     if settings:
         links += '<a href="/admin/">Settings</a>'
     return _page(meta, "Workers", links,
-                 _BODY, _SCRIPT, _STYLE, api=True)
+                 _BODY, _SCRIPT, _STYLE, api=True, index="/index.html")
 
 _BODY = """
 <div class="line"><h1 id="heading">Workers</h1><span id="state" role="status">Connecting…</span></div>
@@ -348,7 +350,7 @@ function render(data){
     origin.append(link(base,j.repository+' / '+j.branch),' · ',
        link('https://github.com/'+j.repository+'/commit/'+j.sha,j.sha.slice(0,12)),
        ' · ',stamp(j.received),' · ',j.stage);
-    if(j.profile)origin.append(el('div',j.profile+' · '+j.action+' · '+(j.selected?j.selected+' native tests':'Full run')));
+    if(j.profile)origin.append(el('div',j.profile+' · '+j.action+' · '+(j.selected?j.selected+' tests':j.scope)));
     if(j.vm)origin.append(el('div',hardware(j.vm)+' \u00b7 Max workers '+(j.vm.max_parallel??'\u2014')+
       ' \u00b7 Assigned '+(j.vm.workers??'\u2014')));
     if(worker)origin.append(' · ',link(base+'/'+worker,worker));

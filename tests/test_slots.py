@@ -119,3 +119,98 @@ else:
         assert state() == b"blocked"
         spawned()
         assert state() == b"free"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Skynet host launch gate")
+def test_slot_server_waits_for_capacity_and_release(tmp_path, monkeypatch):
+    import socket
+    from vmtest.hv import slots
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(slots, "_LOCK", tmp_path / "launch.lock")
+    inventory = iter([10, 9, 10])
+    monkeypatch.setattr(slots, "running_vms", lambda _: next(inventory))
+    path = Path("slots")
+    with slots.slot_server(path, 10, None):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(path))
+            assert client.recv(1) == b"0"
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(path))
+            assert client.recv(1) == b"1"
+            with slots._LOCK.open("a+b") as lock:
+                assert not slots._acquire(lock)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(path))
+            assert client.recv(1) == b"0"
+    assert not path.exists()
+
+
+def test_pending_guests_stop_when_pool_finishes(tmp_path, monkeypatch):
+    from vmtest.hv import slots
+    monkeypatch.setattr(slots, "_LOCK", tmp_path / "launch.lock")
+    ready, stop = Event(), Event()
+    ready.set()
+    stop.set()
+    with pytest.raises(TimeoutError, match="Pool finished"):
+        with slots.vm_slot(10, None, 1, .01, (ready, stop)):
+            pytest.fail("no extra VM after last case")
+
+
+def test_linux_lab_limits_include_external_guests(tmp_path, monkeypatch):
+    from vmtest.hv import slots
+    proc = tmp_path / "proc"
+    def vm(n, name, memory):
+        path = proc / str(n)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "comm").write_text(name)
+        (path / "cmdline").write_bytes(b"qemu-system-i386\x00-m\x00" + memory + b"\x00")
+    vm(1, "qemu-system-i38", b"size=10G")
+    assert slots.lab_capacity(1, None, proc)
+    vm(2, "qemu-system-i38", b"1024")
+    assert slots.lab_capacity(2, None, proc)
+    vm(2, "qemu-system-i38", b"1025")
+    assert not slots.lab_capacity(2, None, proc)
+    vm(2, "qemu-system-i38", b"unknown")
+    assert not slots.lab_capacity(2, None, proc)
+    vm(2, "VBoxHeadless", b"1024")
+    assert not slots.lab_capacity(2, None, proc)
+    assert not slots.lab_capacity(6, None, proc)
+
+
+def test_linux_lab_admits_tenth_one_gib_guest(tmp_path):
+    from vmtest.hv.slots import lab_capacity
+    for pid in range(9):
+        folder = tmp_path / str(pid)
+        folder.mkdir()
+        (folder / "comm").write_text("qemu-system-i38")
+        (folder / "cmdline").write_bytes(b"qemu-system-i386\0-m\x001024\0")
+    assert lab_capacity(9, None, tmp_path)
+
+
+def test_lab_launcher_uses_managed_capacity_only_with_server(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from vmtest.hv import slots
+    monkeypatch.setattr(slots, "_LOCK", tmp_path / "launch.lock")
+    monkeypatch.setattr(slots, "running_vms", lambda *a, **kw: 9)
+    monkeypatch.setenv("VMTEST_MAX_WORKERS", "10")
+    monkeypatch.setenv("VMTEST_LAB_REVISION", "a" * 40)
+    monkeypatch.delenv("VMTEST_SLOT_SOCKET", raising=False)
+    with pytest.raises(TimeoutError):
+        with slots.vm_slot(6, None, .05, .01):
+            pytest.fail("unmanaged launcher exceeded six")
+    monkeypatch.setenv("VMTEST_SLOT_SOCKET", "/lab-slots")
+    monkeypatch.setattr(slots.socket, "AF_UNIX", 1, raising=False)
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.recv.return_value = b"1"
+    monkeypatch.setattr(slots.socket, "socket", lambda *a: client)
+    with slots.vm_slot(6, None, .2, .01) as spawned:
+        spawned()
+    client.connect.assert_called_once_with("/lab-slots")
+    client.recv.return_value = b"0"
+    with pytest.raises(TimeoutError):
+        with slots.vm_slot(6, None, .05, .01):
+            pytest.fail("launch denied by host")

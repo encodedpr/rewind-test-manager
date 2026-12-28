@@ -131,7 +131,7 @@ done:
     return error;
 }
 
-void probe_connectex(void)
+int rewind_connectex(int mode)
 {
     /* Keep the OVERLAPPED and payload alive even if a timed-out I/O completes late. */
     static struct trial good, bad;
@@ -151,8 +151,10 @@ void probe_connectex(void)
         else
         {
             extension = 1;
-            error = attempt(connect_ex, &good, 1);
-            refusal = attempt(connect_ex, &bad, 0);
+            if (mode != 2)
+                error = attempt(connect_ex, &good, 1);
+            if (mode != 1)
+                refusal = attempt(connect_ex, &bad, 0);
         }
     }
     if (s != INVALID_SOCKET)
@@ -163,4 +165,12 @@ void probe_connectex(void)
            good.peer, bad.attempted && (refusal == ERROR_CONNECTION_REFUSED || refusal == WSAECONNREFUSED),
            error, refusal);
     fflush(stdout);
+    if (mode == 2)
+        return bad.attempted && (refusal == ERROR_CONNECTION_REFUSED || refusal == WSAECONNREFUSED);
+    return !error && extension && good.connected && good.bytes == 8 && good.data && good.updated && good.peer;
+}
+
+void probe_connectex(void)
+{
+    rewind_connectex(0);
 }

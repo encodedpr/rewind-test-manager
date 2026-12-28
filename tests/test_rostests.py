@@ -1,4 +1,6 @@
 """One pytest suite per executable on the ReactOS test CD."""
+from contextlib import contextmanager
+from threading import Event, Lock
 import json
 import os
 from pathlib import Path
@@ -36,10 +38,10 @@ def rostests_guest(request):
         return
 
     busy = running_vms(cfg["vboxmanage"], timeout=cfg["slot_wait_s"])
-    limit = min(len(items), max(1, cfg["max_parallel"] - busy))
+    limit = min(len(items), cfg["max_parallel"])
     settings = {k: v for k, v in cfg.items() if k not in ("iso", "compiler", "qemu", "qemu_img", "vboxmanage", "native_dirs")}
     settings["max_parallel"] = int(os.getenv("VMTEST_MAX_WORKERS", cfg["max_parallel"]))
-    settings.update(job_id=os.getenv("VMTEST_JOB_ID"), workers=limit, external_vms=busy, iso_sha256=expected)
+    settings.update(job_id=os.getenv("VMTEST_JOB_ID"), workers=0, external_vms=busy, iso_sha256=expected)
     baseline = None
     if cache := os.getenv("VMTEST_SNAPSHOT_CACHE"):
         baseline = golden_snapshot(Path(cache), image, expected, cfg, catalog()["reactos_commit"])
@@ -54,8 +56,26 @@ def rostests_guest(request):
     live = report.live
     machine = guest_description(cfg)
 
+    ready, stop, lock = Event(), Event(), Lock()
+    cfg["pool_events"] = (ready, stop)
+
+    def record(index, error=None):
+        with lock:
+            if error:
+                settings.setdefault("unavailable", {})[index] = str(error)
+            else:
+                settings["workers"] += 1
+                ready.set()
+            path = report.directory / "workers.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+            tmp.replace(path)
+
+    @contextmanager
     def start(index):
-        return dispatch_guest(image, report.directory / f"guest-{index:02}", expected, cfg, baseline)
+        with dispatch_guest(image, report.directory / f"guest-{index:02}", expected, cfg, baseline) as vm:
+            record(index)
+            yield vm
 
     def execute(vm, item):
         stream, digest = vm
@@ -81,11 +101,9 @@ def rostests_guest(request):
 
     def failed(index, exc):
         print(f"Guest {index} unavailable: {exc}", flush=True)
-        settings["workers"] -= 1
-        settings.setdefault("unavailable", {})[index] = str(exc)
-        (report.directory / "workers.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        record(index, exc)
 
-    with parallel_cases(items, limit, start, execute, failed) as tasks:
+    with parallel_cases(items, limit, start, execute, failed, stop) as tasks:
         yield tasks
 
 

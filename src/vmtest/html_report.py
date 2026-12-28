@@ -22,7 +22,23 @@ WORDMARK = (
 )
 
 
-_STYLE = """
+def wordmark(index="../index.html"):
+    return f'<a class="home" href="{index}" aria-label="{PRODUCT} home">{WORDMARK}</a>'
+
+
+_TRAIL_STYLE = """
+.home{display:inline-flex;align-items:center;min-height:40px;text-decoration:none}
+.home:hover strong{color:#117453}
+nav.trail{display:flex;align-items:center;flex-wrap:wrap;gap:2px 0;margin:14px 0 0;font-size:14px;line-height:1.45}
+.trail>*{display:inline-block;overflow-wrap:anywhere;min-width:0;padding:5px 0}
+.trail>*+*::before{content:"/";display:inline-block;color:#777f79;margin:0 10px;font-weight:400}
+.trail a{color:#245d88;text-underline-offset:3px}
+nav [aria-current=page]{color:var(--ink);font-weight:650;text-decoration:none}
+.trail+.head{margin-top:8px}
+"""
+
+
+_STYLE = _TRAIL_STYLE + """
 tbody.folded tr[data-outcome],tbody.underFold{display:none!important}
 .group .toggle{border:none;background:transparent;padding:2px 8px;color:inherit}
 .toggle:before{content:"+"}.toggle[aria-expanded=true]:before{content:"\\2212"}
@@ -71,6 +87,8 @@ button:hover,tbody tr:hover{background:var(--wash)}
 .group.suite td:first-child{padding-left:24px}
 .group small{display:inline-block;min-width:56px;font-weight:400}
 .summary .num{white-space:nowrap}
+.summary td.metrics{white-space:normal;overflow-wrap:anywhere;font:12px var(--mono);text-align:right}
+@media(min-width:741px){.summary td.checks.metrics{width:30%}}
 .group span{color:var(--muted);font-weight:400}
 .path{overflow-wrap:anywhere}
 .path a{color:#245d88}
@@ -129,6 +147,8 @@ h1+details{margin-top:18px;border-top:1px solid var(--rule)}
  .group td.num{padding:0 6px}
  .group td:empty{display:none}
  .summary .checks:before{content:"Results "}
+ .summary td.metrics:not(.checks):before{content:"Recorded metrics "}
+ .summary td.original:before{content:"Original status "}
  .summary tr[data-outcome] .num:not(.checks):before{content:"Time taken "}
  .name{order:-1;flex:0 0 100%;margin-bottom:4px}
  td.data{margin-left:auto}
@@ -171,7 +191,33 @@ function updateTimes(rows,groups){
 const form=document.querySelector('form'), rows=[...document.querySelectorAll('tr[data-outcome]')];
 const search=form.querySelector('input'), facets=[...form.querySelectorAll('.facet')];
 const groups=[...form.querySelectorAll('tbody')], suites=form.elements.suite;
-const closed=new Set();
+const closed=new Set(), scope=document.getElementById('scope');
+const filters=['q','target','outcome','kind','native','review'];
+function selection(){
+  const params=new URLSearchParams();
+  for(const name of filters){
+    const value=form.elements[name]?.value;
+    if(value)params.set(name,value);
+  }
+  return params;
+}
+function trail(){
+  const params=selection(), module=form.elements.module;
+  scope.removeAttribute('aria-current');
+  while(scope.nextElementSibling)scope.nextElementSibling.remove();
+  let current=scope;
+  for(const field of [module,suites]){
+    if(!field.value)break;
+    const link=document.createElement('a');
+    link.textContent=field.selectedOptions[0].textContent.replace(/ [(][0-9]+[)]$/,'');
+    params.set(field.name,field===module?field.value:field.value.slice(module.value.length+2));
+    link.href='#'+params;
+    scope.parentElement.append(link);
+    current=link;
+  }
+  current.setAttribute('aria-current','page');
+  return params.toString();
+}
 const key=g=>g.dataset.suite||g.dataset.module;
 function fold(){
   for(const g of groups){
@@ -216,6 +262,10 @@ function filter(){
 }
 function navigate(){
   const params=new URLSearchParams(location.hash.slice(1));
+  for(const name of filters){
+    const field=form.elements[name];
+    if(field)field.value=params.get(name)||'';
+  }
   const module=params.get('module')||'', suite=params.get('suite');
   form.elements.module.value=module;
   suites.value=suite ? module+'::'+suite : '';
@@ -223,15 +273,13 @@ function navigate(){
   if(!suites.value)suites.value='';
   reveal();
   filter();
+  trail();
 }
 function update(){
   filter();
   reveal();
-  const module=form.elements.module.value;
-  const scope=module ? '#module='+encodeURIComponent(module) : '';
-  const suite=suites.value.slice(module.length+2);
-  history.replaceState(null,'',location.href.split('#')[0]+scope+
-    (scope&&suite ? '&suite='+encodeURIComponent(suite) : ''));
+  const hash=trail();
+  history.replaceState(null,'',location.href.split('#')[0]+(hash?'#'+hash:''));
 }
 for(const btn of facets)btn.onclick=()=>{form.elements[btn.dataset.key].value=btn.value;update()};
 form.oninput=e=>{
@@ -332,14 +380,14 @@ def script_source(script):
     return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
 
 
-def _page(data, title, links, content, script="", style="", *, api=False):
+def _page(data, title, links, content, script="", style="", *, api=False, index="../index.html"):
     date = data["started_utc"][:19].replace("T", " ") + " UTC"
     connect = "connect-src 'self'; " if api else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; {connect}style-src 'unsafe-inline'; script-src {script_source(script)}; img-src 'self' file:; base-uri 'none'; form-action 'none'">
 <title>{_e(title)} · {PRODUCT}</title><style>{_STYLE}{style}</style></head>
-<body><header>{WORDMARK}<time>{_e(date)}</time><nav>{links}</nav></header>
+<body><header>{wordmark(index)}<time>{_e(date)}</time><nav aria-label="Actions">{links}</nav></header>
 <main>{content}</main><footer>{_e(data['run_id'])}</footer>
 <script>{script}</script></body></html>"""
 
@@ -419,8 +467,14 @@ def case_name(row):
 def test_kind(row):
     """Keep the original pytest identity independent of the report grouping."""
     module = row.get("module", "").removeprefix("tests/test_").removesuffix(".py")
+    if row.get("snapshot_kind") == "lab":
+        return "Live regressions"
+    if row.get("target") == "Historical replay":
+        return "Offline replay"
     if module == "rostests" or row.get("native_selected"):
         suite = suite_name(row)
+        if suite == "rewind_network":
+            return "CORE regressions"
         if suite == "kmtest":
             return "Kernel tests"
         if suite.endswith("_winetest"):
@@ -455,6 +509,8 @@ def report_group(row):
         return module, row["suite"]
     name = row["test"].removeprefix("test_").partition("[")[0]
     if source == "rostests":
+        if suite_name(row) == "rewind_network":
+            return "Networking", "ConnectEx" if "17174" in name else "UDP"
         group = {"Kernel tests": "kmtests", "API tests": "apitests", "Wine tests": "winetests"}
         return group.get(test_kind(row), "rostests"), suite_name(row)
     if source == "ahk":
@@ -507,10 +563,23 @@ def _facet(key, label, groups):
             f'<select name="{key}" aria-label="{label}">{"".join(options)}</select></fieldset>')
 
 
-def _path(module, suite, page="summary.html"):
+def _trail(data, *, row=None, page="summary.html"):
+    part = page != "summary.html"
+    batch = bool(data.get("runs")) or part or data["run_id"].startswith("run-global-")
+    label = "Global summary" if batch else "Run summary"
+    if data.get("mode") == "replay":
+        label = "Historical replay"
+    trail = f'<nav class="trail" aria-label="Breadcrumb"><a href="../index.html#after={quote(data["run_id"])}">All runs</a>'
+    if part:
+        trail += _link("summary.html", "Global summary")
+        label = run_label(row or data) if (row or data).get("snapshot_kind") else "Run summary"
+    if row is None:
+        return trail + f'<a id="scope" href="{quote(page)}" aria-current="page">{_e(label)}</a></nav>'
+    module, suite = row["module"], row["suite"]
     url = quote(page) + "#module=" + quote(module)
-    return (f'<span class="path"><a href="{url}">{_e(_module(module))}</a> / '
-            f'<a href="{url}&amp;suite={quote(suite)}">{_e(_suite(suite))}</a></span>')
+    return (trail + _link(page, label) + f'<a href="{url}">{_e(_module(module))}</a>'
+            f'<a href="{url}&amp;suite={quote(suite)}">{_e(_suite(suite))}</a>'
+            '<span aria-current="page">Test details</span></nav>')
 
 
 def _history_link(data, row=None):
@@ -521,8 +590,7 @@ def _history_link(data, row=None):
                 scope["after"] = run["run_id"]
                 break
         scope.update(target=row["target"], module=row["module"], test=row["nodeid"])
-    label = "Test history" if row else "All runs"
-    links = f'<a href="../index.html#{_e(urlencode(scope))}">{label}</a>'
+    links = f'<a href="../index.html#{_e(urlencode(scope))}">Test history</a>' if row else ""
     if not row and data.get("comparison"):
         scope.update(before=data["comparison"]["previous"], view="compare")
         links += f'<a href="../index.html#{_e(urlencode(scope))}">Compare with previous</a>'
@@ -536,6 +604,10 @@ def _table(label, groups):
     for name, counts in groups.items():
         lines.append(f"| {name} | " + " | ".join(str(counts.get(key, 0)) for key in columns) + " |")
     return lines
+
+
+def _metrics(row):
+    return " · ".join(f"{name} {value}" for name, value in row.get("metrics", {}).items())
 
 
 def _markdown(data):
@@ -560,6 +632,10 @@ def _markdown(data):
                  if key in row]
         links.extend(f"[frame {i}]({quote(p)})" for i, p in enumerate(row["screenshots"], 1))
         links.extend("Warning — " + message for message in row.get("native", {}).get("warnings", []))
+        if "historical_status" in row:
+            links.append("Original status " + row["historical_status"])
+        if row.get("metrics"):
+            links.append(_metrics(row))
         if links or row["outcome"] != "passed":
             details.append(f"- {row['id']} · {row['target']} · [`{row['nodeid']}`]({row['html']}) · "
                            f"{row['outcome']} · {runner_label(row)} " + " ".join(links))
@@ -631,7 +707,10 @@ def _summary(directory, data, groups):
         title = "Collection failed · " + title
     elif data["status"] == "incomplete":
         title = "Incomplete · " + title
-    content = [f'<div class="head"><h1>{_e(title)}</h1><div class="elapsed">Elapsed {_duration(data.get("duration_s"))}</div></div>']
+    if data.get("mode") == "replay":
+        title = "Historical replay · " + title
+    content = [_trail(data, page=data.get("page", "summary.html")),
+               f'<div class="head"><h1>{_e(title)}</h1><div class="elapsed">Elapsed {_duration(data.get("duration_s"))}</div></div>']
     for commit in data.get("reactos_commits", []):
         content.append(f'<p class="details">ReactOS commit <code>{_e(commit)}</code></p>')
     bars = "".join(f'<i class="{_tone(k)}" style="flex:{totals[k]}"></i>' for k in keys if totals.get(k))
@@ -639,8 +718,6 @@ def _summary(directory, data, groups):
     content.append(_comparison(directory, data.get("comparison")))
     if data.get("runs"):
         content.append(batch_links(data["runs"]))
-    elif data.get("snapshot_kind"):
-        content.append('<p class="details">' + _e(run_label(data)) + ' · ' + _link("summary.html", "Batch overview") + '</p>')
     if data.get("sources"):
         links = " · ".join(_link(path, Path(path).parent.name) for path in data["sources"])
         content.append(f'<details class="compare"><summary>Source reports</summary>{links}</details>')
@@ -672,7 +749,7 @@ def _summary(directory, data, groups):
         modules.setdefault(module, {})[suite] = len(rows)
     content.append(_facet("module", "Modules", modules))
     content.append("""</aside><section><div class="filters">
-<input type="search" aria-label="Search tests" placeholder="Find a test" autocomplete="off">
+<input type="search" name="q" aria-label="Search tests" placeholder="Find a test" autocomplete="off">
 <select name="suite" aria-label="Suite"><option value="">All suites</option>""")
     for module, group in sorted(modules.items(), key=lambda item: _module(item[0]).casefold()):
         content.append(f'<optgroup label="{_e(_module(module))}" data-module="{_e(module)}">')
@@ -693,11 +770,18 @@ def _summary(directory, data, groups):
         content.append('</select><select name="review" aria-label="Finding"><option value="">All findings</option>')
         for key, count in findings.most_common():
             content.append(f'<option value="{_e(key)}">{_e(key)} ({count})</option>')
-    content.append("""</select><button type="reset">Reset</button><button type="button" id="collapse">Collapse all</button>
+    replay = data.get("mode") == "replay"
+    if replay:
+        note = "Replay checks validate saved evidence. Original status and measurements describe the earlier experiment."
+        status, target, results, elapsed = "Replay check", "Original status", "Recorded metrics", "Replay time"
+    else:
+        note = "Results show passed checks / executed checks. Group totals follow filters. Parallel test times can overlap."
+        status, target, results, elapsed = "Status", "Target", "Results", "Time taken"
+    content.append(f"""</select><button type="reset">Reset</button><button type="button" id="collapse">Collapse all</button>
 <button type="button" id="expand">Expand all</button><output id="count"></output></div>
-<p class="compare">Results show passed checks / executed checks. Group totals follow filters. Parallel test times can overlap.</p>
-<table aria-label="Test results"><thead><tr><th>Status</th><th>Test</th><th>Target</th><th class="num">Results</th>
-<th class="num">Time taken</th><th>Evidence</th><th>Data</th></tr></thead>""")
+<p class="compare">{note}</p>
+<table aria-label="Test results"><thead><tr><th>{status}</th><th>Test</th><th>{target}</th><th class="num">{results}</th>
+<th class="num">{elapsed}</th><th>Evidence</th><th>Data</th></tr></thead>""")
     for module, suites in modules.items():
         content.append(f'<tbody data-module="{_e(module)}">')
         content.append(_group_row(module, None, (r for s in suites for r in groups[module, s]), data.get("page", "summary.html")))
@@ -706,7 +790,7 @@ def _summary(directory, data, groups):
             rows = groups[module, suite]
             content.append(f'<tbody data-module="{_e(module)}" data-suite="{_e(module)}::{_e(suite)}">')
             content.append(_group_row(module, suite, rows, data.get("page", "summary.html")))
-            content.extend(_test_rows(rows))
+            content.extend(_test_rows(rows, replay=replay))
             content.append('</tbody>')
     content.append('</table><p id="empty" hidden>No matching tests.</p></section></form>')
     links = _history_link(data) + _link("summary.json", "Batch JSON" if data.get("case_ids") else "JSON")
@@ -717,7 +801,7 @@ def _summary(directory, data, groups):
     return _page(data, title, links, "".join(content), _FILTER)
 
 
-def _test_rows(rows):
+def _test_rows(rows, *, replay=False):
     for row in rows:
         attrs = " ".join(f'data-{k}="{_e(row[k])}"' for k in ("target", "outcome"))
         attrs += f' data-kind="{_e(row.get("test_kind", ""))}" data-node="{_e(row["nodeid"])}"'
@@ -747,9 +831,18 @@ def _test_rows(rows):
             attrs += f' data-passed="{counts["passed"]}" data-total="{counts["executed"]}"'
             if category == "earlier_failure":
                 subtitle += " \u00b7 Final summary"
+        if replay:
+            original = _status(row["historical_status"]) if "historical_status" in row else "—"
+            target = f'<td class="original">{original}</td>'
+            result = f'<td class="metrics">{_e(_metrics(row) or "—")}</td>'
+        else:
+            target = f'<td>{_e(_target(row["target"]))}</td>'
+            metrics = _metrics(row) if row.get("metrics") else ""
+            classes = "num checks metrics" if metrics else "num checks"
+            result = f'<td class="{classes}">{_e(metrics or rate)}</td>'
         yield f"""<tr {attrs}><td>{_status(row['outcome'])}</td>
 <td class="name"><a href="{quote(page)}">{label}</a><small>{subtitle}</small><small>{_e(runner_label(row))}</small></td>
-<td>{_e(_target(row['target']))}</td><td class="num checks">{_e(rate)}</td><td class="num">{_duration(seconds)}</td>
+{target}{result}<td class="num">{_duration(seconds)}</td>
 <td class="data">{_link(page, 'Details')}</td><td class="data">{_link(row['json'],'JSON')}</td></tr>"""
 
 
@@ -795,10 +888,16 @@ def _case(directory, data, rows, index):
             and type(number) is int and number > 0):
         links += f'<a hidden id="worker" href="/workers/{job}/{worker}/{number}">Worker console</a>'
         script = _WORKER_LINK
-    content = f"""<div class="details">{_status(row['outcome'])}<b>{_e(_target(row['target']))}</b>
-    {_e(row.get("test_kind", ""))} {_path(row['module'], row['suite'], page)}<span>Time taken {_duration(case_seconds(row))}</span></div>
+    content = _trail(data, row=row, page=page) + f"""<div class="details">{_status(row['outcome'])}<b>{_e(_target(row['target']))}</b>
+    {_e(row.get("test_kind", ""))}<span>Time taken {_duration(case_seconds(row))}</span></div>
     <h1><code>{_e(name)}</code></h1>"""
     content += f'<p class="details">{"VM settings" if row.get("runner") else "Environment"} <b>{_e(runner_label(row))}</b></p>'
+    if row.get("target") == "Live guest" and row.get("reason"):
+        content += f'<p class="details">{_e(row["reason"])}</p>'
+    if "historical_status" in row:
+        content += f'<p class="details">Original status {_status(row["historical_status"])}</p>'
+    if row.get("metrics"):
+        content += f'<p class="details">Recorded metrics <code>{_e(_metrics(row))}</code></p>'
     if row.get("reactos_commit"):
         content += f'<p class="details">ReactOS commit <code>{_e(row["reactos_commit"])}</code></p>'
     for key, label in (("test_source", "Test entry"), ("failure_source", "Failed check"),
@@ -865,7 +964,7 @@ def run_label(run):
     if run["target"] in ("unselected", "router (unresolved)"):
         return "No target selected"
     kind = run["snapshot_kind"]
-    name = {"native": "Native", "installed": "Installed", "unverified": "Snapshot unknown", "host": "Host checks"}.get(kind, kind)
+    name = {"native": "Native", "installed": "Installed", "unverified": "Snapshot unknown", "host": "Host checks", "lab": "Lab"}.get(kind, kind)
     if kind == "host":
         return name
     snapshot = run.get("snapshot_id") or ""

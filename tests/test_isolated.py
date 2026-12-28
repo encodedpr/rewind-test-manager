@@ -163,3 +163,153 @@ def test_failed_only_is_pinned_to_native_revision(tmp_path):
     path.write_text(json.dumps({"cases": [dict(row, nodeid="--help")]}))
     with pytest.raises(ValueError):
         job.failed_nodes(path, "a"*40, "i386")
+
+
+def test_app_phase_uses_desktop_once_and_preserves_native_and_host(image, harness, monkeypatch):
+    from contextlib import nullcontext
+    ui = image.parent / "ui"
+    ui.mkdir()
+    cd = ui / "ahk.iso"
+    cd.write_bytes(b"desktop")
+    meta = dict(arch="i386", reactos_commit="a"*40, assets={}, sha256={cd.name:job.sha256(cd)})
+    (ui/"build.json").write_text(json.dumps(meta))
+    called = []
+    monkeypatch.setattr(job, "global_progress", lambda work:nullcontext(work))
+    monkeypatch.setattr(job, "pytest_run", lambda work, kind, nodes, **kw:called.append((kind,nodes)))
+    monkeypatch.setattr(job, "finish", lambda output, runs:0)
+    monkeypatch.setattr(job, "run_apps", lambda *a:called.append(("apps",a)) or [], raising=False)
+    assert job.main([str(image), "--apps-iso", str(cd)]) == 0
+    assert [name for name,_ in called] == ["native","apps","host"]
+    assert "--ignore=tests/test_ahk.py" in called[-1][1]
+    (ui/"build.json").write_text(json.dumps(dict(meta, reactos_commit="b"*40)))
+    with pytest.raises(ValueError):
+        job.main([str(image), "--apps-iso", str(cd), "--preflight"])
+
+
+def test_policy_applied_to_fresh_build_before_pytest(image, harness, monkeypatch):
+    from contextlib import nullcontext
+    path = image.with_name("policy.json")
+    modules = dict(wine=True, api=False, kernel=False, other=False, apps=False)
+    calls = []
+    monkeypatch.setattr(job, "pytest_run", lambda work, kind, chosen, **kw: calls.append((kind, chosen)))
+    monkeypatch.setattr(job, "finish", lambda output, runs: 0)
+    monkeypatch.setattr(job, "global_progress", lambda work: nullcontext(work))
+    path.write_text(json.dumps(dict(modules=modules, suites={})))
+    with pytest.raises(ValueError, match="No matching"):
+        job.main([str(image), "--test-policy", str(path)])
+    assert not calls
+    path.write_text(json.dumps(dict(modules=modules, suites={"sample.exe":True})))
+    assert job.main([str(image), "--test-policy", str(path)]) == 0
+    assert [c[0] for c in calls] == ["native","host"]
+
+
+def test_full_job_includes_fresh_lab_once(image, harness, monkeypatch):
+    from contextlib import nullcontext
+    calls = []
+    monkeypatch.setattr(job, "pytest_run", lambda work, kind, chosen, **kw: calls.append((kind, kw)))
+    monkeypatch.setattr(job, "finish", lambda output, runs: 0)
+    monkeypatch.setattr(job, "global_progress", lambda work: nullcontext(work))
+    monkeypatch.setattr(job, "lab_plan", lambda suites: [(1, ["vmtests/test_kernel.py::test_dispatcher"])])
+    monkeypatch.setenv("VMTEST_LAB_BUILD", "/build/output")
+    monkeypatch.setenv("ROUTER_REPLAY", "never")
+    assert job.main([str(image)]) == 0
+    assert [name for name, kw in calls] == ["native", "lab-01-001", "host"]
+    lab = calls[1][1]
+    assert lab["ROUTER_QA_LIVE"] == "1" and lab["VMTEST_LAB_REVISION"] == "a"*40
+    assert "ROUTER_REPLAY" not in os.environ
+
+
+def test_lab_console_splits_shared_guest_commands():
+    from vmtest.lab import case_console
+    log = b"boot\nVMQA BEGIN kmtest.exe First\none\nVMQA END 0\nVMQA BEGIN kmtest.exe Second\n" \
+          b"Second: 69 tests executed (0 marked as todo, 0 failures), 0 skipped.\nVMQA END 0\nVMQA DONE\n"
+    selected, counts = case_console(log, {"test":"Second"})
+    assert selected.startswith(b"boot\nVMQA BEGIN kmtest.exe Second") and b"First" not in selected
+    assert counts["passed"] == 69
+    ports = b"boot\nVMQA BEGIN ports.exe\nPORTCHECK DONE\nVMQA END 0\n"
+    assert case_console(ports + log, {}, "test_listener_identity") == (ports, None)
+    assert case_console(log, {"test":"Missing"}) == (b"boot\n", None)
+
+
+def test_lab_skips_only_missing_prerequisites(tmp_path):
+    from types import SimpleNamespace
+    from vmtest.lab import prerequisite
+    item = SimpleNamespace(path=Path("test_native.py"), originalname="test_native_batch",
+                           callspec=SimpleNamespace(params={"executable":"kmtest","name":"KeEvent"}))
+    assert not prerequisite(item, tmp_path, {"kmtest.exe:KeEvent"}, 1)
+    assert "kmtest.exe:KeEvent" in prerequisite(item, tmp_path, set(), 1)
+    item.path = Path("test_services.py")
+    assert "dnsd" in prerequisite(item, tmp_path, set(), 1)
+
+
+def test_lab_groups_shared_boot_cases_and_reserves_all_peers():
+    from types import SimpleNamespace
+    from vmtest import lab
+    def item(name, fixture=None, **params):
+        return SimpleNamespace(path=Path('test_performance.py'), originalname=name,
+                               nodeid=f"{name}[{params}]", fixturenames=[fixture] if fixture else [],
+                               callspec=SimpleNamespace(params=params))
+    items = [item("test_delivery", "transit", transit="eight", case="one"),
+             item("test_sender_options", "transit", transit="eight", case="one"),
+             item("test_vector", "sweep", adapter="pcnet", buffers=4),
+             item("test_large", "sweep", adapter="pcnet", size=16),
+             item("test_large", "sweep", adapter="e1000", size=16),
+             item("test_best_route", gateway=True), item("test_best_route", gateway=False)]
+    groups = lab.workloads(items)
+    assert sorted((w,len(nodes)) for w,nodes in groups) == [(1,1),(1,1),(2,1),(2,2),(4,2)]
+    assert sorted(n for _,nodes in groups for n in nodes) == sorted(i.nodeid for i in items)
+
+
+def test_lab_scheduler_fills_ten_and_reuses_slots():
+    from threading import Barrier, Lock
+    lock, barrier = Lock(), Barrier(10, timeout=5)
+    active = peak = 0
+    def execute(worker, nodes):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(active, peak)
+        if nodes[0] < 10:
+            barrier.wait()
+        with lock:
+            active -= 1
+        return nodes[0]
+    runs = job.schedule_lab([(1,[i]) for i in range(13)], 10, execute)
+    assert sorted(runs) == list(range(13)) and peak == 10
+
+
+def test_lab_scheduler_fits_indivisible_groups():
+    from threading import Barrier
+    barrier = Barrier(3, timeout=5)
+    def execute(worker, nodes):
+        if nodes[0] != 3:
+            barrier.wait()
+        return nodes[0]
+    assert sorted(job.schedule_lab([(4,[4]),(4,[5]),(3,[3]),(2,[2])],10,execute)) == [2,3,4,5]
+
+
+def test_lab_routed_requires_forwarding_not_extra_services(tmp_path):
+    from types import SimpleNamespace
+    from vmtest.lab import prerequisite
+    driver = tmp_path / "drivers/network/tcpip/tcpip.sys"
+    driver.parent.mkdir(parents=True)
+    driver.write_bytes(b"stock")
+    item = SimpleNamespace(path=Path("test_performance.py"), originalname="test_delivery",
+                           callspec=SimpleNamespace(params={"transit":"two"}))
+    assert "IPEnableRouter" in prerequisite(item, tmp_path, set(), 10)
+    driver.write_bytes("IPEnableRouter".encode("utf-16le"))
+    assert prerequisite(item, tmp_path, set(), 10) is None
+    assert "3 workers" in prerequisite(item, tmp_path, set(), 2)
+
+
+def test_retry_lab_only_failed_or_error_from_same_live_build():
+    def row(name, outcome):
+        return dict(nodeid=name, outcome=outcome, reactos_commit="a"*40, snapshot_kind="lab")
+    data = dict(cases=[row("a","passed"),row("b","error"),row("c","failed"),row("d","skipped"),
+                       dict(row("e","failed"), snapshot_kind="native")])
+    plan = [(1,["a","c"]), (4,["b","d"])]
+    assert job.retry_lab(plan, data, "a"*40) == [(1,["c"]), (4,["b"])]
+    for source, revision in [(data,"b"*40),(dict(data,replay=True),"a"*40),
+                             (dict(cases=[row("removed","error")]),"a"*40)]:
+        with pytest.raises(ValueError):
+            job.retry_lab(plan, source, revision)

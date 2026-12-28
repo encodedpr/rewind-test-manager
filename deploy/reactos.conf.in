@@ -36,7 +36,7 @@ server {
         auth_basic "ReactOS tests";
         auth_basic_user_file ${VMTEST_HTPASSWD};
         limit_except POST { deny all; }
-        client_max_body_size 4k;
+        client_max_body_size 128k;
         proxy_pass http://127.0.0.1:${VMTEST_PORT};
     }
     location / {
