@@ -1,10 +1,53 @@
 """Exercise native worker metadata without launching guests."""
 import json
+import shutil
+import subprocess
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+
+
+def test_progress_preserves_visible_suite_when_rows_are_inserted(tmp_path):
+    from vmtest.live import LiveProgress
+
+    node = shutil.which("node")
+    chrome = shutil.which("chrome") or shutil.which("google-chrome")
+    if not node or not chrome or subprocess.run([node, "-e", "require.resolve('playwright')"],
+                                               capture_output=True, timeout=10).returncode:
+        pytest.skip("Optional layout check requires Node.js, Playwright and Chrome")
+    progress = LiveProgress(tmp_path, 100)
+    pages = []
+    for first in (15, 0):
+        for i in range(first, 80):
+            progress.entries[i] = dict(node="case", labels=["API", f"suite{i:02}", "case", "API"],
+                                       status="passed", worker="guest-01", machine="test", start=1, end=2)
+        pages.append(progress.render())
+    check = """
+const pages=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const assert=require('node:assert/strict');
+(async()=>{
+  const browser=await require('playwright').chromium.launch({executablePath:process.argv[1]});
+  try {
+    const page=await browser.newPage({viewport:{width:390,height:700}});
+    await page.route('**/*', r=>r.fulfill({contentType:'text/html',body:pages.shift()}));
+    await page.goto('http://rewind.invalid/progress.html');
+    await page.getByRole('button',{name:'suite50'}).click();
+    const [delta, expanded, overflow]=await page.evaluate(async()=>{
+      document.activeElement.scrollIntoView({block:'center'});
+      const y=document.activeElement.getBoundingClientRect().top;
+      await refresh();
+      return [document.activeElement.getBoundingClientRect().top-y,document.activeElement.getAttribute('aria-expanded'),
+              document.documentElement.scrollHeight-innerHeight];
+    });
+    assert.ok(Math.abs(delta)<=1);
+    assert.equal(expanded,'true');
+    assert.equal(overflow,0);
+  } finally {await browser.close()}
+})();
+"""
+    subprocess.run([node, "-e", check, chrome], input=json.dumps(pages).encode(), check=True, timeout=30)
 
 
 def events(root):

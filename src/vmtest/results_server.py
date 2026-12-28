@@ -223,8 +223,10 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
     scripts = (run_index.index_script(), worker_view._SCRIPT, html_report._FILTER,
                html_report._WORKER_LINK, live._SCRIPT, live._SCRIPT + live._REFRESH)
     allowed_scripts = " ".join(map(html_report.script_source, scripts))
-    # Archived summary and progress scripts from release 37a12a5.
+    # Archived summary and progress scripts, including jobs running during deployment.
     allowed_scripts += (" 'sha256-efC6hzZhNqCrx4tVTuQmG3JqaAF8wDQ0dCAFTiSM7Pg='"
+                        " 'sha256-UoRN9DeJC8nAG8SCxx8AqyOZBkjwTVdmswN+Ee5cpWU='"
+                        " 'sha256-sQ3cromtwAsmZLu5d4GEG2ISCe1y2SY8ei5+vKLuHTE='"
                         " 'sha256-tJJ0gD1c+wJuwDaEZWaOGCeK+3yEvfrAVvVPnSYNzd4='"
                         " 'sha256-0Hf77iuO+x55h80B1qPpwKBRew5M5saQWrWyM7kkqFw='")
 

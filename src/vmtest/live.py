@@ -77,8 +77,18 @@ def _labels(row):
 
 
 _STYLE = r"""
+@media screen{
+ body,main{display:flex;flex-direction:column}
+ body{height:100vh;height:100dvh}
+ main{flex:1;min-height:0}
+ body>header,main,footer{margin-block:0}
+ footer{padding:5px 0}
+ nav.trail{margin-top:4px}
+ .matrix{flex:1;min-height:0;overflow:auto;overflow-anchor:none;scroll-padding-top:32px}
+ #workers{max-height:36vh;max-height:36dvh;overflow:auto}
+}
 main{font-size:13px}
-#active{position:sticky;top:0;background:white;z-index:2;max-height:48vh;overflow:auto;border-bottom:2px solid #33564b}
+#active{border-bottom:2px solid #33564b}
 #active h1{font-size:19px;letter-spacing:-.02em;margin-right:auto}
 #active .head{margin:9px 0;gap:6px 14px;font-weight:600}
 progress{width:100%;height:5px;display:block;accent-color:#197553;margin-bottom:5px;border:none}
@@ -88,7 +98,7 @@ progress::-webkit-progress-value{background:#197553}
 .running a,td.name a{color:#155986;text-decoration:underline;text-decoration-color:#b6ccd9}
 .running code{overflow-wrap:anywhere}
 .running b{color:#185746}
-.matrix{overflow:auto;max-height:70vh}
+#workers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr));column-gap:18px}
 .matrix thead{display:table-header-group}
 .matrix tr:not([hidden]){display:table-row}
 .matrix th,.matrix td{white-space:nowrap;padding:4px 9px;border-bottom:1px solid #e4e6e1}
@@ -104,7 +114,7 @@ progress::-webkit-progress-value{background:#197553}
 .matrix .case:target,.matrix tr:hover{background:#eff4ec}
 .matrix th:first-child,.matrix td:first-child{position:sticky;left:0;background:inherit}
 .matrix tr{background:white}
-.matrix th:first-child{background:var(--wash);z-index:2}
+.matrix th:first-child{background:var(--wash);z-index:2;min-width:min(44vw,220px)}
 .matrix td:first-child{width:auto;max-width:50vw;white-space:normal;overflow-wrap:anywhere}
 .matrix th:not(:first-child),.matrix td:not(:first-child){text-align:right}
 .matrix tr:not(.case) td:not(:first-child),.num{font-family:var(--mono)}
@@ -112,10 +122,29 @@ progress::-webkit-progress-value{background:#197553}
 @media(max-width:600px){.running{grid-template-columns:62px minmax(0,1fr) auto;gap:4px;font-size:12px}
 .running b{display:none}.running code span{display:block}.matrix th,.matrix td{padding:4px 6px}
 .matrix td.name{padding-left:15px}header time{display:none}}
+@media screen and (max-height:520px){
+ header{min-height:0;padding:0}header time,footer{display:none}
+ #active .head{margin:3px 0}#workers{max-height:22dvh}
+}
 """
 
 _SCRIPT = """
 const key='suites:'+location.pathname;
+const matrix=document.querySelector('.matrix');
+// New suites can sort above the reader. Keep a visible row at the same screen position.
+function position(){
+  const box=matrix.getBoundingClientRect();
+  const row=matrix.scrollTop ? document.elementFromPoint(box.left+12,box.top+box.height/2)?.closest('tbody tr') : null;
+  return {id:row?.id,group:row?.querySelector('button')?.value,y:row?.getBoundingClientRect().top,
+          top:matrix.scrollTop,left:matrix.scrollLeft,workers:document.getElementById('workers').scrollTop};
+}
+function restore(pos){
+  const row=pos.id?document.getElementById(pos.id):
+    pos.group&&[...matrix.querySelectorAll('button')].find(b=>b.value===pos.group)?.closest('tr');
+  matrix.scrollLeft=pos.left;
+  matrix.scrollTop=row?.offsetHeight?matrix.scrollTop+row.getBoundingClientRect().top-pos.y:pos.top;
+  document.getElementById('workers').scrollTop=pos.workers;
+}
 let open=new Set();
 try{open=new Set(JSON.parse(sessionStorage.getItem(key)||'[]'))}catch{}
 function expand(follow=true){
@@ -133,6 +162,13 @@ function expand(follow=true){
   }
 }
 expand();
+if(location.protocol==='file:'){
+  try{
+    const saved=sessionStorage.getItem('scroll:'+key);
+    sessionStorage.removeItem('scroll:'+key);
+    if(saved)restore(JSON.parse(saved));
+  }catch{}
+}
 addEventListener('hashchange',()=>expand());
 document.addEventListener('click',e=>{
   const b=e.target.closest('button[aria-expanded]');
@@ -150,27 +186,35 @@ function tick(){
   }
 }
 tick();
-setInterval(tick,1000);
+const timer=setInterval(tick,1000);
 async function refresh(){
-  if(location.protocol==='file:')return location.reload();
+  if(location.protocol==='file:'){
+    try{sessionStorage.setItem('scroll:'+key,JSON.stringify(position()))}catch{}
+    return location.reload();
+  }
   try{
     const response=await fetch(location.pathname,{cache:'no-store'});
     if(!response.ok)throw Error();
     const doc=new DOMParser().parseFromString(await response.text(),'text/html');
-    if(!doc.querySelector('#active'))throw Error();
-    if(!doc.querySelector('progress'))return location.reload();
+    if(!doc.querySelector('#workers')||!doc.querySelector('.matrix table'))throw Error();
+    const pos=position();
     const focus=document.activeElement;
-    document.querySelector("nav").textContent="Live progress";
-    for(const selector of ['header time','#active','.matrix table']){
-      document.querySelector(selector).replaceWith(doc.querySelector(selector));
+    for(const selector of ['header time','header nav','#active','.matrix table','main>small']){
+      const next=doc.querySelector(selector);
+      if(next)document.querySelector(selector)?.replaceWith(next);
     }
-    expand();
+    expand(false);
     tick();
-    if(focus.matches('button,a')){
+    restore(pos);
+    if(!focus.isConnected&&focus.matches('button,a')){
       const next=[...document.querySelectorAll('button,a')].find(b=>focus.href?b.href===focus.href:b.value===focus.value);
       if(next)next.focus({preventScroll:true});
     }
-  }catch{document.querySelector('nav').textContent='Update failed · retrying'}
+    if(!document.querySelector('progress')){
+      clearInterval(timer);
+      return;
+    }
+  }catch{document.querySelector('header nav').textContent='Update failed · retrying'}
   setTimeout(refresh,4000);
 }
 setTimeout(refresh,4000);
@@ -279,8 +323,9 @@ class LiveProgress:
             entry["row"] = (f'<tr class="case" id="test-{key}"><td class="name" title="{title}">{label}</td>'
                             f'<td colspan="2">{escape(worker)}</td><td colspan="2" class="{colors.get(state, "")}">{state}</td>'
                             f'<td class="num">{checks}</td><td class="num">{seconds}</td></tr>')
-        header += "".join(row for _, row in sorted(active)) + "</div>"
-        table = ['<div class="matrix"><table><thead><tr><th>Module / suite / test</th><th>Done</th>'
+        header += '<div id="workers">' + "".join(row for _, row in sorted(active)) + "</div></div>"
+        table = ['<div class="matrix" role="region" aria-label="Test results" tabindex="0">'
+                 '<table><thead><tr><th>Module / suite / test</th><th>Done</th>'
                  '<th>Passed</th><th>Failed</th><th>Skipped</th><th>Checks passed</th>'
                  '<th title="Sum of completed test durations">Test time</th></tr></thead>']
         for (module, kind), suites in sorted(groups.items()):
