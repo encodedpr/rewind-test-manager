@@ -72,7 +72,7 @@ def test_partial_body_survives_disconnect(tmp_path):
 
 
 def test_transport_timeout_preserves_output(tmp_path):
-    from vmtest.drivers.capture import capture_case
+    from vmtest.drivers.capture import capture_case, com2_step
 
     class Timeout(io.BytesIO):
         def read(self, size):
@@ -82,10 +82,13 @@ def test_transport_timeout_preserves_output(tmp_path):
             return chunk
 
     case = tmp_path / "case"
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError), com2_step(tmp_path, "native"):
         capture_case(Timeout(frame(b"OUT1", 0, b"before hang")), 7, case,
                      stdout=io.BytesIO(), stderr=io.BytesIO())
     assert (case / "stdout.log").read_bytes() == b"before hang"
+    log = (tmp_path / "steps.log").read_text()
+    assert "COM2 native ERROR TimeoutError" in log and "ms" in log
+    assert "before hang" not in log
     result = json.loads((case / "capture.json").read_text())
     assert not result["complete"] and result["exit_code"] is None
 

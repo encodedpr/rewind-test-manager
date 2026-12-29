@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .history import _local, has_results, summaries, visible_parts
 from .html_report import _page, case_name, case_seconds, check_rate, guest_summary, report_group, _target
+from .live import BatchProgress
 from .runners import runner_info, runner_label
 
 _MARKER = "<!-- ros-vm-tests run index -->\n"
@@ -100,8 +101,68 @@ def _record(folder, data):
                 revision=", ".join(c for c in commits if re.fullmatch("[0-9a-f]{40}", c)))
 
 
+def _active_batches(root, members):
+    """Claim worker sessions before they can appear as standalone history rows."""
+    for folder in root.glob("run-global-isolated-*"):
+        if not re.fullmatch(r"run-global-isolated-[a-zA-Z0-9_-]+", folder.name):
+            continue
+        try:
+            if (not _local(folder, directory=True) or (folder / "summary.json").exists()
+                    or (folder / "progress.stopped").exists() or not _local(folder / "progress.html")):
+                continue
+            batch = BatchProgress(folder)
+            batch.read(guests_only=True)
+            stage = _metadata(root / folder.name.removeprefix("run-global-"), "stage.json")
+            groups = {}
+            for entry in batch.entries.values():
+                job, target = entry.get("job"), entry.get("target")
+                if not re.fullmatch("[a-f0-9]{64}", job or "") or target not in ("reactos", "reactos-amd64", "ws2003"):
+                    continue
+                groups.setdefault((job, target), []).append(entry)
+            live = []
+            for (job, target), entries in groups.items():
+                start = datetime.fromtimestamp(min(e["start"] for e in entries), timezone.utc)
+                cases = []
+                for entry in entries:
+                    module, suite, name, _ = entry["labels"]
+                    cases.append(dict(target=target, node=entry["node"], module=module, suite=suite,
+                                      name=name, outcome=entry["status"] if "end" in entry else "running",
+                                      page="progress.html", time=None))
+                live.append(dict(id=f"{folder.name}-{target}-{job}", folder=folder.name, page="progress.html",
+                                 snapshot=_target(target), job=job, start=start.isoformat(), status="running",
+                                 revision=stage["reactos_commit"], cases=cases, time=None))
+            if live:
+                members.update(p.stem for p in folder.glob("run-*.state") if _local(p))
+                yield from live
+        except (OSError, KeyError, ValueError, TypeError, OverflowError, AttributeError):
+            continue
+
+
+def _job_rows(folder, data, parts):
+    """A job pins one profile. Preserve snapshot pages for standalone reports."""
+    groups = {}
+    for part in parts:
+        job = part["job"]
+        if not re.fullmatch("[a-f0-9]{64}", job or ""):
+            yield part
+            continue
+        target = part["cases"][0]["target"]
+        groups.setdefault((job, target, part["revision"]), []).append(part)
+    for (job, target, revision), group in groups.items():
+        cases = [case for part in group for case in part["cases"]]
+        checks = {k: sum(c.get("checks", {}).get(k, 0) for c in cases) for k in ("passed", "executed")}
+        outcomes = {case["outcome"] for case in cases}
+        status = ("failed" if outcomes & {"failed", "error"} else "skipped" if outcomes == {"skipped"}
+                  else "passed_with_skips" if "skipped" in outcomes else "passed")
+        yield dict(group[0], id=f"{folder.name}-{target}-{job}", page="summary.html", cases=cases,
+                   status=status, rate=check_rate(checks), start=data["started_utc"],
+                   time=_seconds(data["duration_s"]))
+
+
 def _runs(root, guests_only):
     records, members = [], set()
+    if guests_only and root.is_dir() and not root.is_symlink():
+        yield from _active_batches(root, members)
     for folder, data in summaries(root, members=members):
         try:
             if data.get("runs"):
@@ -117,7 +178,7 @@ def _runs(root, guests_only):
                                 snapshot=_target(part["target"]))
                     parts.append(item)
                 members.update(data["sessions"])
-                records.extend(parts)
+                records.extend(_job_rows(folder, data, parts) if guests_only else parts)
                 continue
             if guests_only:
                 data = guest_summary(data)
@@ -327,8 +388,15 @@ _BODY = """
 _SCRIPT = r"""
 const $=id=>document.getElementById(id);
 
-const byId=new Map(runs.map(run=>[run.id,run]));
-for(const run of runs)for(const c of run.cases)c.profile=run.profile||c.runner||'Unspecified';
+const byId=new Map();
+function indexRuns(){
+  byId.clear();
+  for(const run of runs){
+    byId.set(run.id,run);
+    for(const c of run.cases)c.profile=run.profile||'Not recorded';
+  }
+}
+indexRuns();
 const fmt=t=>t==null?'—':t>=1?t.toFixed(2)+' s':(1000*t).toFixed(1)+' ms';
 const started=r=>r.start.slice(0,19).replace('T',' ');
 const unique=items=>[...new Set(items)];
@@ -346,7 +414,7 @@ function matchesRun(run,commit,from,to){
          (!from||minute>=from)&&(!to||minute<=to);
 }
 function search(run,c,q){
-  return !q||[run.id,started(run),run.start,run.revision,run.subject,run.snapshot,run.profile,c.node,c.suite,c.name,c.config,c.worker].some(s=>
+  return !q||[run.id,started(run),run.start,run.revision,run.subject,run.snapshot,c.profile,c.node,c.suite,c.name,c.config,c.worker].some(s=>
     s&&s.toLowerCase().includes(q.toLowerCase()))||
     c.suite?.toLowerCase().replaceAll('-','').includes(q.toLowerCase());
 }
@@ -457,8 +525,7 @@ function renderList(visible){
       }
     }
     const target=cell(tr,run.snapshot||targets(rows),'runner');
-    if(run.profile&&run.profile.toLowerCase()!==target.textContent.toLowerCase())
-      target.append(element('small',run.profile));
+    target.append(element('small',run.profile||'Not recorded'));
     const modules=new Map();
     for(const c of rows)modules.set(c.module,(modules.get(c.module)||0)+1);
     const info=cell(tr,'','name');
@@ -475,7 +542,7 @@ function renderList(visible){
         line.append(a,count.toLocaleString());details.append(line);
       }
     }
-    const single=rows.length===1?rows[0]:null;
+    const single=rows.length===1&&run.status!=='running'?rows[0]:null;
     if(single){
       const test=element('small','');
       test.append(link(folder+'/'+single.page,single.name),' · '+fmt(single.time));
@@ -493,7 +560,13 @@ function renderList(visible){
     if(rate)result.append(element('small',checksLabel(single,rate),'checks'));
     const measured=rows.filter(c=>c.time!=null);
     const elapsed=cell(tr,measured.length?fmt(measured.reduce((n,c)=>n+c.time,0)):'—','num');
-    elapsed.append(element('small','Run · '+fmt(run.time)));
+    if(run.status==='running')elapsed.textContent='In progress';
+    else elapsed.append(element('small','Run · '+fmt(run.time)));
+    if(run.status==='running'){
+      cell(tr,link(folder+'/progress.html','Live progress'));
+      list.append(tr);
+      continue;
+    }
     const pick=element('button','Use run');
     pick.onclick=()=>{ $('after').value=run.id; $('before').value=''; save(false); $('after').focus() };
     cell(tr,pick);
@@ -542,15 +615,16 @@ function renderDiff(a,b,match){
 }
 function draw(){
   const p=new URLSearchParams(location.hash.slice(1)), {match,visible,group}=scope(p);
-  const comparing=p.get('view')==='compare'&&['before','after'].every(k=>group.includes(byId.get(p.get(k))));
-  const menu=new Map(visible.map(([r])=>[r.id,label(r)]));
+  const completed=visible.filter(([r])=>r.status!=='running');
+  const comparing=p.get('view')==='compare'&&['before','after'].every(k=>group.includes(byId.get(p.get(k)))&&byId.get(p.get(k)).status!=='running');
+  const menu=new Map(completed.map(([r])=>[r.id,label(r)]));
   if(comparing)for(const k of ['before','after']){
     const r=byId.get(p.get(k)); menu.set(r.id,label(r));
   }
   const after=choices('after',menu,p.get('after'));
   const ids=new Set((byId.get(after)?.cases||[]).filter(match).map(matchId));
-  const previous=visible.find(([r,rows])=>r.start<byId.get(after).start&&rows.some(c=>ids.has(matchId(c))));
-  const other=visible.find(([r])=>r.id!==after);
+  const previous=completed.find(([r,rows])=>r.start<byId.get(after).start&&rows.some(c=>ids.has(matchId(c))));
+  const other=completed.find(([r])=>r.id!==after);
   const requested=p.get('before');
   const before=choices('before',menu.size>1?menu:new Map(),menu.has(requested)&&requested!==after?requested:(previous||other)?.[0].id,
                        menu.size>1?'':'No baseline available');
@@ -644,7 +718,7 @@ if(pollJobs){
         const complete=await fetch('/api/runs',{cache:'no-store'});
         if(!complete.ok)throw Error();
         runs.splice(0,runs.length,...await complete.json());
-        byId.clear();for(const run of runs)byId.set(run.id,run);
+        indexRuns();
         draw();
       }
       current=next;activity(next);

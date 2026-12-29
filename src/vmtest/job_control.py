@@ -9,6 +9,7 @@ from pathlib import Path
 from . import worker_view
 
 
+WINDOWS = {"w2k3": "Windows Server 2003", "xp-sp3": "Windows XP SP3", "win7-x86": "Windows 7 x86"}
 NATIVE_MODULES = ("wine", "api", "kernel", "other")
 
 
@@ -20,7 +21,9 @@ def lab_suites(tests):
 
 
 def default_tests(os_id, apps=True):
-    modules = {} if os_id == "w2k3" else dict.fromkeys(NATIVE_MODULES, True)
+    if os_id in WINDOWS:
+        return dict(modules=dict(wine=False, api=False, apps=apps), suites={})
+    modules = dict.fromkeys(NATIVE_MODULES, True)
     if os_id == "reactos":
         modules["lab"] = True
     if os_id != "ros-amd64":
@@ -51,7 +54,7 @@ def enabled(tests, name):
 def app_suites(tests):
     if "apps" not in tests["modules"]:
         return []
-    installed = "wine" not in tests["modules"]
+    installed = "kernel" not in tests["modules"]
     return [name for name, spec in app_catalog().items()
             if (not installed or "exe" in spec) and enabled(tests, name)]
 
@@ -76,12 +79,13 @@ def validate_tests(tests, os_id, limit=None):
     for name in suites:
         if (module(name) not in modules or
                 (name not in apps and name not in LAB_SUITES and not re.fullmatch(r"\w{1,123}\.exe", name, re.ASCII)) or
-                (os_id == "w2k3" and "exe" not in apps[name])):
+                (os_id in WINDOWS and name in apps and "exe" not in apps[name])):
             raise ValueError("Unsupported suite for this target.")
     if limit and (any(on and not limit["modules"].get(k, False) for k, on in modules.items()) or
                   any(enabled(tests, k) and not enabled(limit, k) for k in suites.keys() | limit["suites"].keys())):
         raise ValueError("Selection includes locked tests. Edit the target first.")
-    if not (any(modules.get(k) for k in NATIVE_MODULES) or app_suites(tests) or lab_suites(tests)):
+    if not (any(modules.get(k) for k in NATIVE_MODULES) or app_suites(tests) or lab_suites(tests)
+            or any(on and module(name) in NATIVE_MODULES for name, on in suites.items())):
         raise ValueError("Select at least one module or suite.")
     return tests
 
@@ -164,12 +168,63 @@ def failures(results, key, sha, arch, *, apps=False):
     return []
 
 
+def ordered(queue, paths):
+    """Explicit priority first, then new arrivals in their original receipt order."""
+    order = worker_view._safe(queue, "order")
+    ids = order.read_text(encoding="ascii").splitlines() if order else []
+    rank = {key: i for i, key in enumerate(ids)}
+    return sorted(paths, key=lambda p: (rank.get(p.stem, len(ids)), p.lstat().st_mtime_ns, p.name))
+
+
+def waiting(queue, repository):
+    status = queue.parent / "status"
+    return ordered(queue, [p for p, _ in worker_view._receipts(queue, repository, None)
+                           if p.parent == queue and not (status / (p.stem + ".txt")).exists()
+                           and not p.with_suffix(".cancel").exists()])
+
+
+BATCH = re.compile(r"run-global-isolated-[a-zA-Z0-9_-]{8,64}")
+
+
+def completed(results, queue):
+    """List completed batches without loading thousands of individual case records."""
+    if not results:
+        return
+    for folder in results.glob("run-global-isolated-*"):
+        if not BATCH.fullmatch(folder.name):
+            continue
+        work = folder.name.removeprefix("run-global-")
+        stage = worker_view._safe(results, work + "/stage.json")
+        summary = worker_view._safe(results, folder.name + "/summary.json")
+        if not summary or not worker_view._safe(results, folder.name + "/summary.html"):
+            continue
+        try:
+            sha = json.loads((stage or summary).read_bytes())["reactos_commit"]
+            stat = summary.stat()
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        if not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
+            continue
+        yield dict(run=folder.name, sha=sha, version=str(stat.st_mtime_ns),
+                   date=datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                   pending=(queue / (folder.name + ".delete")).exists())
+
+
 def command(root, results, repository, cfg, index, request, write):
+    if isinstance(request, dict) and request.get("action") == "delete":
+        if set(request) != {"action", "run", "version"}:
+            raise ValueError("Choose a completed run.")
+        selected = next((r for r in completed(results, root / "queue") if r["run"] == request["run"]), None)
+        if not selected or selected["pending"] or selected["version"] != request["version"]:
+            raise ValueError("Run unavailable or changed. Refresh the list.")
+        write(root / "queue" / (selected["run"] + ".delete"), selected["version"].encode())
+        return dict(message="Deletion queued. The worker will remove the run when idle.")
+
     if not isinstance(request, dict) or not isinstance(request.get("job"), str):
         raise ValueError("Choose a job.")
     action, key = request.get("action"), request["job"]
     fields = {"action", "job", "selection", "target"} if action == "start" else {"action", "job"}
-    if (action not in ("start", "retry", "failed", "cancel") or set(request) != fields
+    if (action not in ("start", "retry", "failed", "cancel", "up", "down") or set(request) != fields
             or not re.fullmatch("[a-f0-9]{64}", key)):
         raise ValueError("Invalid job action.")
     queue, status = root / "queue", root / "status"
@@ -179,6 +234,17 @@ def command(root, results, repository, cfg, index, request, write):
         raise ValueError("Choose a received push for this repository.")
     sha = record["sha"]
     stage = worker_view._tail(worker_view._safe(status, key + ".txt"))
+    if action in ("up", "down"):
+        keys = [p.stem for p in waiting(queue, repository)]
+        if key not in keys:
+            raise ValueError("Only queued jobs can move. Refresh the list.")
+        pos = keys.index(key)
+        dest = pos + (-1 if action == "up" else 1)
+        if not 0 <= dest < len(keys):
+            raise ValueError("Job is already at the end in that direction.")
+        keys[pos], keys[dest] = keys[dest], keys[pos]
+        write(queue / "order", ("\n".join(keys) + "\n").encode("ascii"))
+        return dict(id=key, message=f"Moved to queue position {dest + 1}.")
     if action == "cancel":
         if worker_view.terminal(stage):
             raise ValueError("This job has already ended.")
@@ -193,7 +259,7 @@ def command(root, results, repository, cfg, index, request, write):
     # Older automated jobs predate named profiles and ran on the default i386 target.
     profile = request["target"] if action == "start" else original.get("profile", "reactos")
     target = cfg["targets"].get(profile) if isinstance(profile, str) else None
-    if not target or not target["enabled"] or target["os"] == "w2k3":
+    if not target or not target["enabled"] or target["os"] in WINDOWS:
         raise ValueError("Select an enabled ReactOS target.")
     arch = "amd64" if target["os"] == "ros-amd64" else "i386"
     if action != "start" and original.get("arch", "i386") != arch:

@@ -27,7 +27,7 @@ def verified_template(base):
 
 
 def build_probe(directory, build, names, *, cfg, installed=False):
-    sources = [ROOT / "guest" / f"core_{name}.c" for name in names]
+    sources = [ROOT / "tests/rostests/network" / f"core_{name}.c" for name in names]
     gcc = cfg.get("gcc", "i686-w64-mingw32-gcc")
     tool = "mkisofs.exe" if os.name == "nt" else "mkisofs"
     mkisofs = cfg.get("mkisofs", build / "host-tools" / "bin" / tool)

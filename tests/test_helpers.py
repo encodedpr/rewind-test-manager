@@ -63,37 +63,37 @@ def cli(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("script, args, target, options", [
-    ("drive", ["reactos", "--pristine", "--keep-running", "--step", "ALT+i|menu|0"],
+    ("replay_keys", ["reactos", "--pristine", "--keep-running", "--step", "ALT+i|menu|0"],
      "reactos", {"restore": True, "keep_running": True}),
-    ("explore_win", ["ws2003", "1"], "ws2003", {"restore": True}),
-    ("poke", ["ENTER", "welcome"], "ws2003", {"running": True}),
-    ("watch", ["ws2003", "--duration", "1", "--no-ocr"], "ws2003", {"running": True}),
-    ("explore_install", [], "reactos", {"keep_running": True}),
+    ("capture_windows_setup", ["ws2003", "1"], "ws2003", {"restore": True}),
+    ("send_keys", ["ENTER", "welcome"], "ws2003", {"running": True}),
+    ("watch_screen", ["ws2003", "--duration", "1", "--no-ocr"], "ws2003", {"running": True}),
+    ("open_reactos_setup", [], "reactos", {"keep_running": True}),
 ])
 def test_guard_and_fresh_artifacts(cli, monkeypatch, script, args, target, options):
     monkeypatch.setenv("VMTEST_DISPOSABLE", target)
     cli.run(script, *args)
     cli.run(script, *args)
     assert cli.calls == [(target, options)] * 2
-    if script != "explore_install":
+    if script != "open_reactos_setup":
         assert len(cli.frames) == 2
         assert cli.frames[0].parent != cli.frames[1].parent
         assert all(list(path.parent.glob("*.png")) for path in cli.frames)
 
 
 @pytest.mark.parametrize("script, args", [
-    ("poke", ["ENTER", "../escape"]),
-    ("poke", ["ENTER", "C:\\unsafe"]),
-    ("poke", ["ENTER", "CON.txt"]),
-    ("poke", ["ENTER", "ready", "--wait", "nan"]),
-    ("drive", ["reactos", "--step", "ENTER|ok|1", "--step", "DOWN|../escape|1"]),
-    ("drive", ["reactos", "--step", "ENTER|ok|1", "--step", "WRONG|bad|1"]),
-    ("drive", ["reactos", "--step", "ENTER|ok|inf"]),
-    ("drive", ["reactos", "--settle", "-1"]),
-    ("explore_win", ["ws2003", "0"]),
-    ("explore_install", ["ws2003"]),
-    ("watch", ["ws2003", "--duration", "inf"]),
-    ("watch", ["ws2003", "--interval", "0"]),
+    ("send_keys", ["ENTER", "../escape"]),
+    ("send_keys", ["ENTER", "C:\\unsafe"]),
+    ("send_keys", ["ENTER", "CON.txt"]),
+    ("send_keys", ["ENTER", "ready", "--wait", "nan"]),
+    ("replay_keys", ["reactos", "--step", "ENTER|ok|1", "--step", "DOWN|../escape|1"]),
+    ("replay_keys", ["reactos", "--step", "ENTER|ok|1", "--step", "WRONG|bad|1"]),
+    ("replay_keys", ["reactos", "--step", "ENTER|ok|inf"]),
+    ("replay_keys", ["reactos", "--settle", "-1"]),
+    ("capture_windows_setup", ["ws2003", "0"]),
+    ("open_reactos_setup", ["ws2003"]),
+    ("watch_screen", ["ws2003", "--duration", "inf"]),
+    ("watch_screen", ["ws2003", "--interval", "0"]),
 ])
 def test_reject_before_opening_guest(cli, script, args):
     with pytest.raises(SystemExit):

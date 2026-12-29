@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from vmtest.drivers.capture import capture_case
+from vmtest.drivers.capture import capture_case, com2_step
 from vmtest.config import native_settings
 from vmtest.hv.pool import parallel_cases
 from vmtest.hv.rostests import Dispatch, boot_tests, case_debug, dispatch_guest, golden_snapshot
@@ -115,7 +115,8 @@ def run_case(guest, native_case, evidence, exe, name, row=None):
     if controlled:
         stream.console_label = f"{root.name} {exe}:{name}"
         try:
-            stream.start(number, f"{exe}:{name}")
+            with com2_step(evidence, "dispatch"):
+                stream.start(number, f"{exe}:{name}")
         except Exception:
             write_case_debug(evidence, stream.boot_debug, b"", row)
             raise
@@ -124,7 +125,8 @@ def run_case(guest, native_case, evidence, exe, name, row=None):
     listing = evidence / "list"
     skipped = None
     try:
-        status = capture_case(stream, number - 1, listing)
+        with com2_step(evidence, "list"):
+            status = capture_case(stream, number - 1, listing)
         names = (listing / "stdout.log").read_bytes().splitlines()
         print(exe, name, flush=True)
         target = "reactos-amd64" if stream.cfg.get("arch") == "amd64" else "reactos"

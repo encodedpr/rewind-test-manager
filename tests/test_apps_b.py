@@ -37,13 +37,14 @@ def test_private_control_input_sends_value_without_logging_it(monkeypatch, tmp_p
     variable = "VMTEST_VNC_PASSWORD"
     monkeypatch.setenv(variable, secrets.token_hex(4))
     wire = io.BytesIO()
-    guest = Desktop(None, Mock(sendall=wire.write), io.BytesIO(b"OK 31\nOK -\n"), tmp_path)
-    guest.byte_delay = 0
+    secret = os.environ[variable].encode().hex()
+    echoes = f"appcmd probe\nOK 31\nappcmd set 4564697431 {secret}\nOK -\n"
+    guest = Desktop(None, Mock(sendall=wire.write), io.BytesIO(echoes.encode()), tmp_path)
     app = Application(guest, {}, {})
     app.set_private_text("Edit1", variable)
     field = wire.getvalue().splitlines()[-1].split()[-1]
     assert bytes.fromhex(field.decode()) == os.environ[variable].encode()
-    assert [line.split()[1:] for line in (tmp_path / "steps.log").read_text().splitlines()] == [
+    assert [line.split()[2:4] for line in (tmp_path / "steps.log").read_text().splitlines()] == [
         ["probe", "OK"], ["set", "OK"],
     ]
 

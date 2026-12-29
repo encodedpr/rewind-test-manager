@@ -1,24 +1,26 @@
 """Stage the compiled test build and run the isolated ReactOS suites."""
+
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC
+from pathlib import Path
+from threading import Event, Thread
 
 import pytest
-
 from pack_rostests import pack, sha256
 from prepare_desktop import prepare
+
 from vmtest import job_control
-from vmtest.config import REPO_ROOT, native_settings, results_dir, iso_available
+from vmtest.config import REPO_ROOT, iso_available, native_settings, results_dir
 from vmtest.rostests import generate, plan, visible_cases
 
 
@@ -29,11 +31,14 @@ def read(path):
 def verified_snapshot(folder, digest):
     try:
         proof = read(folder / "isolation.json")
-        if (proof["iso_sha256"] == digest and proof["marker_created"] is True
-                and proof["marker_absent_after_restore"] is True
-                and read(folder / "guest/media.json")["disk_filesystem"] == "FAT32"
-                and (folder / "guest/snapshot-boot.log").is_file()
-                and proof["sha256"] == sha256(folder / "guest/scratch.qcow2")):
+        if (
+            proof["iso_sha256"] == digest
+            and proof["marker_created"] is True
+            and proof["marker_absent_after_restore"] is True
+            and read(folder / "guest/media.json")["disk_filesystem"] == "FAT32"
+            and (folder / "guest/snapshot-boot.log").is_file()
+            and proof["sha256"] == sha256(folder / "guest/scratch.qcow2")
+        ):
             return proof["sha256"]
     except (KeyError, TypeError, OSError, ValueError):
         pass
@@ -60,8 +65,9 @@ def desktop_profile(image, profile, cache, dest, cfg):
     if "baseline" in data["desktop"]:
         raise ValueError(f"Use a preparation profile without [desktop.baseline]: {profile}")
     installed = data.get("installed")
-    if installed and (installed["target"] != "reactos" or
-                      sha256(Path(installed["base"])) != installed["sha256"].lower()):
+    if installed and (
+        installed["target"] != "reactos" or sha256(Path(installed["base"])) != installed["sha256"].lower()
+    ):
         raise ValueError("Expected the verified ReactOS base disk")
     manifest = read(image.with_name("build.json"))
     digest = manifest["sha256"][image.name]
@@ -86,8 +92,10 @@ def desktop_profile(image, profile, cache, dest, cfg):
     if not pointer.exists() or pointer.read_text(encoding="utf8") != str(folder):
         pointer.write_text(str(folder), encoding="utf8")
     print("Verified desktop", guest, flush=True)
-    dest.write_text(template + f'\n[desktop.baseline]\ndirectory={json.dumps(str(guest))}\n'
-                    f'sha256="{checksum}"\n', encoding="utf8")
+    dest.write_text(
+        template + f'\n[desktop.baseline]\ndirectory={json.dumps(str(guest))}\nsha256="{checksum}"\n',
+        encoding="utf8",
+    )
 
 
 def target_profile(lab, target):
@@ -110,6 +118,7 @@ def target_profile(lab, target):
 
 
 def stage(lab, work, cfg):
+    """Resolve targets and package the selected build before starting any workers."""
     if lab.get("selected") == "w2k3":
         image = Path(lab["desktop_iso"]).resolve(strict=True)
         profile = Path(lab["installed"]).resolve(strict=True)
@@ -121,12 +130,17 @@ def stage(lab, work, cfg):
         guest = Path(baseline["directory"])
         digest = read(image.with_name("build.json"))["sha256"][image.name]
         proof = read(guest.parent / "isolation.json")
-        if (proof["iso_sha256"] != digest or sha256(image) != digest
-                or not proof["marker_created"] or not proof["marker_absent_after_restore"]
-                or proof["sha256"] != baseline["sha256"] or sha256(guest / "scratch.qcow2") != proof["sha256"]):
+        if (
+            proof["iso_sha256"] != digest
+            or sha256(image) != digest
+            or not proof["marker_created"]
+            or not proof["marker_absent_after_restore"]
+            or proof["sha256"] != baseline["sha256"]
+            or sha256(guest / "scratch.qcow2") != proof["sha256"]
+        ):
             raise ValueError("Server 2003 baseline identity or isolation mismatch")
         (work / "installed.toml").write_bytes(profile.read_bytes())
-        state = dict(target="ws2003", desktop=str(image), arch="i386")
+        state = {"target": "ws2003", "desktop": str(image), "arch": "i386"}
         (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
         return state
     cache = Path(lab["cache"]).resolve()
@@ -147,11 +161,18 @@ def stage(lab, work, cfg):
         raise ValueError("Configured native CD does not match build.json")
     if not dispatch or cases != visible_cases():
         raise ValueError("Staging omitted registered native cases")
-    state = dict(arch=cfg["arch"], native=str(native), catalog=str(catalog), native_cases=len(cases))
+    state = {"arch": cfg["arch"], "native": str(native), "catalog": str(catalog), "native_cases": len(cases)}
     if cfg["arch"] == "i386" and lab.get("desktops", True):
         if preparing:
-            desktop = pack(stock, stock, cache, ahk=True, reuse=True,
-                           apps=Path(lab["apps"]), media_dir=Path(lab["media"]))
+            desktop = pack(
+                stock,
+                stock,
+                cache,
+                ahk=True,
+                reuse=True,
+                apps=Path(lab["apps"]),
+                media_dir=Path(lab["media"]),
+            )
             state["desktop"] = str(desktop)
         elif iso_available(lab.get("desktop_iso")):
             desktop = Path(lab["desktop_iso"]).resolve()
@@ -168,9 +189,25 @@ def pytest_run(work, name, nodes, **overrides):
     log = work / (name + ".log")
     print(f"Starting {name} · {log}", flush=True)
     with log.open("xb") as output:
-        result = subprocess.run([sys.executable, "-u", "-B", "-m", "pytest", "-v", "-s",
-                                 "--tb=short", "-p", "no:cacheprovider", *nodes],
-                                env={**os.environ, **overrides}, stdout=output, stderr=subprocess.STDOUT)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-u",
+                "-B",
+                "-m",
+                "pytest",
+                "-v",
+                "-s",
+                "--tb=short",
+                "-p",
+                "no:cacheprovider",
+                *nodes,
+            ],
+            check=False,  # A failing test still produces a valid report.
+            env={**os.environ, **overrides},
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
     # Use the run announced by this specific pytest process, never the newest sibling.
     folder = None
     with log.open(encoding="utf8", errors="replace") as stream:
@@ -189,6 +226,7 @@ class DesktopSelection:
 
     def pytest_collection_finish(self, session):
         from vmtest import applications
+
         self.installed, self.live = [], []
         for item in session.items:
             key, _ = item.obj.application_case
@@ -200,13 +238,16 @@ class DesktopSelection:
 
 def take_desktop_inputs():
     from vmtest.applications.apps_b import PRIVATE_INPUTS
+
     return {key: os.environ.pop(key) for key in PRIVATE_INPUTS.values() if key in os.environ}
 
 
 def desktop_runs(work, state, workers, inputs):
+    """Collect App cases once, then distribute whole tests over the desktop workers."""
     selection = DesktopSelection(state.get("app_suites"))
-    status = pytest.main(["--collect-only", "-qq", "-p", "no:cacheprovider", "tests/test_ahk.py"],
-                         plugins=[selection])
+    status = pytest.main(
+        ["--collect-only", "-qq", "-p", "no:cacheprovider", "tests/test_ahk.py"], plugins=[selection]
+    )
     if status != pytest.ExitCode.OK:
         raise RuntimeError(f"Desktop collection failed (pytest exit {status})")
     if state.get("app_livecd"):
@@ -214,8 +255,13 @@ def desktop_runs(work, state, workers, inputs):
         selection.installed.extend(selection.live)
         selection.live.clear()
         if (wanted := state.get("app_nodes")) is not None:
-            if (not isinstance(wanted, list) or not wanted or not all(isinstance(n, str) for n in wanted)
-                    or len(wanted) != len(set(wanted)) or not set(wanted) <= set(selection.installed)):
+            if (
+                not isinstance(wanted, list)
+                or not wanted
+                or not all(isinstance(n, str) for n in wanted)
+                or len(wanted) != len(set(wanted))
+                or not set(wanted) <= set(selection.installed)
+            ):
                 raise ValueError("Unknown or duplicate Python App selection")
             selection.installed = wanted
     groups = partitions(selection.installed, workers)
@@ -223,23 +269,36 @@ def desktop_runs(work, state, workers, inputs):
     if selection.live and state.get("target") != "ws2003":
         jobs.append(("live", "live", selection.live))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = [pool.submit(pytest_run, work, name, subset, VMTEST_WORKER=name,
-                               VMTEST_AHK_ISO=state["desktop"], VMTEST_AHK_CONFIG=str(work / (profile + ".toml")),
-                               **({"VMTEST_DESKTOP_WORK": str(Path(state["scratch"]) / name)}
-                                  if "scratch" in state else {}), **inputs)
-                   for name, profile, subset in jobs]
+        results = [
+            pool.submit(
+                pytest_run,
+                work,
+                name,
+                subset,
+                VMTEST_WORKER=name,
+                VMTEST_AHK_ISO=state["desktop"],
+                VMTEST_AHK_CONFIG=str(work / (profile + ".toml")),
+                **({"VMTEST_DESKTOP_WORK": str(Path(state["scratch"]) / name)} if "scratch" in state else {}),
+                **inputs,
+            )
+            for name, profile, subset in jobs
+        ]
     return [job.result() for job in results]
 
 
 def host_run(work):
     for key in ("VMTEST_ARCH", "VMTEST_ROSTESTS_CONFIG", "VMTEST_QEMU"):
         os.environ.pop(key, None)
-    return pytest_run(work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"])
+    return pytest_run(
+        work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"]
+    )
 
 
 @contextmanager
 def global_progress(work):
+    """Keep the combined progress page current while independent pytest sessions run."""
     from vmtest.live import BatchProgress
+
     output = results_dir(REPO_ROOT) / ("run-global-" + work.name)
     output.mkdir(parents=True)
     batch = BatchProgress(output)
@@ -270,6 +329,7 @@ def global_progress(work):
 
 def finish(output, runs):
     from merge_runs import collect, write_reports
+
     write_reports(output, collect(output, runs))
     print("Global summary:", output / "summary.html", flush=True)
     return read(output / "summary.json")["exit_code"]
@@ -279,8 +339,12 @@ def replay_properties(item):
     """Read only the external suite's public reporting fields from this JUnit case."""
     from math import isfinite
 
-    fields = {"rewind_module": "module", "rewind_suite": "suite",
-              "rewind_status": "historical_status", "rewind_metrics": "metrics"}
+    fields = {
+        "rewind_module": "module",
+        "rewind_suite": "suite",
+        "rewind_status": "historical_status",
+        "rewind_metrics": "metrics",
+    }
     result = {}
     for prop in item.findall("properties/property"):
         key = fields.get(prop.get("name"))
@@ -294,9 +358,12 @@ def replay_properties(item):
                 raise ValueError("Invalid historical status")
         elif key == "metrics":
             value = json.loads(value)
-            if (not isinstance(value, dict) or any(
-                    not re.fullmatch(r"[\w.%-]+", name) or type(n) not in (int, float)
-                    or (isinstance(n, float) and not isfinite(n)) for name, n in value.items())):
+            if not isinstance(value, dict) or any(
+                not re.fullmatch(r"[\w.%-]+", name)
+                or type(n) not in (int, float)
+                or (isinstance(n, float) and not isfinite(n))
+                for name, n in value.items()
+            ):
                 raise ValueError("Expected named finite numeric replay metrics")
         elif not value or not value.isprintable() or "::" in value or "/" in value or "\\" in value:
             raise ValueError(f"Invalid replay {key} label")
@@ -306,9 +373,10 @@ def replay_properties(item):
 
 def networking_suite(args, parser):
     """Explicit external lab runs have their own evidence and never enter build history."""
-    from datetime import datetime, timezone
     import time
+    from datetime import datetime
     from xml.etree import ElementTree
+
     from vmtest.report import RunSummary, write_reports
 
     cfg = tomllib.loads(args.config.read_text(encoding="utf8"))
@@ -320,8 +388,12 @@ def networking_suite(args, parser):
         parser.error(f"Configure [networking] suite and {key}")
     suite = (base / net["suite"]).resolve()
     private = (base / net[key]).resolve()
-    if not ((suite / "pyproject.toml").is_file() and (suite / "routerqa").is_dir()
-            and (suite / tests).is_dir() and (private.is_file() if live else private.is_dir())):
+    if not (
+        (suite / "pyproject.toml").is_file()
+        and (suite / "routerqa").is_dir()
+        and (suite / tests).is_dir()
+        and (private.is_file() if live else private.is_dir())
+    ):
         parser.error(f"Expected external {tests} and private {key}")
     if live and (args.router_source or args.router_base or args.router_changed):
         parser.error("Router selection requires --networking-replay")
@@ -340,7 +412,11 @@ def networking_suite(args, parser):
     if ref:
         options.append("--router-base=" + ref)
     options.extend("--router-changed=" + name for name in changed)
-    env = {k:v for k,v in os.environ.items() if not k.upper().startswith(("VMTEST_", "PYTEST_", "ROUTER_", "PYTHONPATH"))}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("VMTEST_", "PYTEST_", "ROUTER_", "PYTHONPATH"))
+    }
     env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", ROUTER_QA_LIVE="0")
     results = (base / cfg.get("results", REPO_ROOT / "results")).resolve()
     if results.is_relative_to(private) or results.is_relative_to(suite):
@@ -354,24 +430,52 @@ def networking_suite(args, parser):
         options = ["-k", args.live_filter] if args.live_filter else []
     else:
         options.extend(["--deselect=tests/test_live.py::test_live_services", "--ignore=tests/live"])
-    started, clock = datetime.now(timezone.utc), time.monotonic()
+    started, clock = datetime.now(UTC), time.monotonic()
     with tempfile.TemporaryDirectory(dir=results) as tmp:
         xml = Path(tmp) / "cases.xml"
-        cmd = [sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
-               "-c", "pyproject.toml", tests, "--tb=short", "--junitxml=" + str(xml), *options]
-        status = subprocess.run(cmd, cwd=suite, env=env).returncode
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-c",
+            "pyproject.toml",
+            tests,
+            "--tb=short",
+            "--junitxml=" + str(xml),
+            *options,
+        ]
+        status = subprocess.run(cmd, cwd=suite, env=env, check=False).returncode
         if status not in (0, 1, 5):
             return status
         cases = []
         for item in ElementTree.parse(xml).iter("testcase"):
             cls, name = item.attrib["classname"], item.attrib["name"]
             area = next((p[5:] for p in cls.split(".") if p.startswith("test_")), "other")
-            label = {"live":"Live safeguards", "tcp":"TCP", "udp_bound":"UDP bound"}.get(area, area.replace("_", " ").title())
-            outcome = next((label for tag, label in (("error","error"), ("failure","failed"), ("skipped","skipped"))
-                            if item.find(tag) is not None), "passed")
-            row = dict(id=len(cases)+1, nodeid=f"{cls}::{name}", module="Networking",
-                       suite=label, test=name, target="Live guest" if live else "Historical replay",
-                       outcome=outcome, duration_s=float(item.attrib["time"]))
+            label = {"live": "Live safeguards", "tcp": "TCP", "udp_bound": "UDP bound"}.get(
+                area, area.replace("_", " ").title()
+            )
+            outcome = next(
+                (
+                    label
+                    for tag, label in (("error", "error"), ("failure", "failed"), ("skipped", "skipped"))
+                    if item.find(tag) is not None
+                ),
+                "passed",
+            )
+            row = {
+                "id": len(cases) + 1,
+                "nodeid": f"{cls}::{name}",
+                "module": "Networking",
+                "suite": label,
+                "test": name,
+                "target": "Live guest" if live else "Historical replay",
+                "outcome": outcome,
+                "duration_s": float(item.attrib["time"]),
+            }
             row.update(replay_properties(item))
             if live:
                 if "historical_status" in row:
@@ -388,9 +492,16 @@ def networking_suite(args, parser):
         write_reports(folder, data)
         print("Live regressions:", folder / "summary.html")
         return status
-    data.update(mode="replay", replay=True, notice="Historical replay and offline checks. No guest booted.",
-                selection=dict(source_diff=bool(source), base=(ref or "HEAD") if source else None,
-                               changed_paths=len(changed)))
+    data.update(
+        mode="replay",
+        replay=True,
+        notice="Historical replay and offline checks. No guest booted.",
+        selection={
+            "source_diff": bool(source),
+            "base": (ref or "HEAD") if source else None,
+            "changed_paths": len(changed),
+        },
+    )
     folder = Path(tempfile.mkdtemp(dir=results, prefix="replay-networking-"))
     write_reports(folder, data)
     print("Networking replay:", folder / "summary.html")
@@ -403,7 +514,9 @@ def main():
     select = parser.add_mutually_exclusive_group()
     select.add_argument("--target", choices=("reactos", "ros-amd64", "w2k3"), default="reactos")
     select.add_argument("--profile", help="Use a named profile from settings/worker.json")
-    select.add_argument("--networking-replay", action="store_true", help="Run external networking tests offline only")
+    select.add_argument(
+        "--networking-replay", action="store_true", help="Run external networking tests offline only"
+    )
     select.add_argument("--networking-live", action="store_true", help="Explicit private guest lab")
     parser.add_argument("--live-filter", help="pytest -k selection for --networking-live")
     parser.add_argument("--router-source", type=Path)
@@ -411,7 +524,9 @@ def main():
     parser.add_argument("--router-changed", action="append", metavar="PATH")
     parser.add_argument("--deployment", type=Path, default=REPO_ROOT.parent)
     parser.add_argument("--stage-only", action="store_true")
-    parser.add_argument("--check-apps", action="store_true", help="Inventory local requirements without booting")
+    parser.add_argument(
+        "--check-apps", action="store_true", help="Inventory local requirements without booting"
+    )
     args = parser.parse_args()
     if args.live_filter and not args.networking_live:
         parser.error("--live-filter requires --networking-live")
@@ -424,6 +539,7 @@ def main():
     profile = None
     if args.profile is not None:
         from vmtest import admin
+
         managed = admin.load(args.deployment)
         profile = managed["targets"].get(args.profile)
         if not profile or not profile["enabled"]:
@@ -441,8 +557,11 @@ def main():
     os.chdir(REPO_ROOT)
     if args.check_apps:
         from vmtest.applications import requirements
-        profiles = [tomllib.loads(Path(lab[k]).read_text(encoding="utf8")) if lab.get(k) else {}
-                    for k in ("installed", "live")]
+
+        profiles = [
+            tomllib.loads(Path(lab[k]).read_text(encoding="utf8")) if lab.get(k) else {}
+            for k in ("installed", "live")
+        ]
         data = requirements(Path(lab["apps"]), Path(lab["media"]), *profiles)
         report = Path(lab.get("app_report", Path(lab.get("results", "results")) / "app-requirements.json"))
         report.parent.mkdir(parents=True, exist_ok=True)
@@ -481,17 +600,23 @@ def main():
         if lab.get("settings"):
             values = tomllib.loads(Path(lab["settings"]).read_text(encoding="utf8"))["rostests"] | values
         path = work / "profile.toml"
-        path.write_text("[rostests]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items()), encoding="utf8")
+        path.write_text(
+            "[rostests]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in values.items()), encoding="utf8"
+        )
         os.environ["VMTEST_ROSTESTS_CONFIG"] = str(path)
     if "arch" in lab:
         os.environ["VMTEST_ARCH"] = lab["arch"]
     if args.target != "w2k3" and ("stock" in lab or "source" in lab):
         source = lab.get("source") or Path(lab["stock"]).resolve().parent
         os.environ["VMTEST_REACTOS_SOURCE"] = str(Path(source).resolve())
-    os.environ.update(VMTEST_RESULTS=str(Path(lab.get("results", "results")).resolve()),
-                      VMTEST_TARGETS=str(work / "no-targets.toml"),
-                      PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS="", PYTHONIOENCODING="utf8",
-                      PATH=os.pathsep.join([*lab.get("toolchain", []), os.environ["PATH"]]))
+    os.environ.update(
+        VMTEST_RESULTS=str(Path(lab.get("results", "results")).resolve()),
+        VMTEST_TARGETS=str(work / "no-targets.toml"),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="",
+        PYTHONIOENCODING="utf8",
+        PATH=os.pathsep.join([*lab.get("toolchain", []), os.environ["PATH"]]),
+    )
     cfg = native_settings()
     # Compiler temporaries belong on the build volume. Nested pytest projects
     # need their own system temp root outside this repository.
@@ -528,12 +653,25 @@ def main():
     with global_progress(work) as output:
         if args.target == "w2k3":
             return finish(output, desktop_runs(work, state, cfg["max_parallel"], inputs))
-        golden = cache / "snapshots" / (args.profile or args.target) / cfg["arch"] / read(Path(state["catalog"]))["reactos_commit"]
+        golden = (
+            cache
+            / "snapshots"
+            / (args.profile or args.target)
+            / cfg["arch"]
+            / read(Path(state["catalog"]))["reactos_commit"]
+        )
         runs = []
         if native_nodes:
-            runs.append(pytest_run(work, "native", native_nodes, VMTEST_ROSTESTS_ISO=state["native"],
-                                   VMTEST_ROSTESTS_CATALOG=state["catalog"],
-                                   VMTEST_SNAPSHOT_CACHE=str(golden) if policy == "golden" else ""))
+            runs.append(
+                pytest_run(
+                    work,
+                    "native",
+                    native_nodes,
+                    VMTEST_ROSTESTS_ISO=state["native"],
+                    VMTEST_ROSTESTS_CATALOG=state["catalog"],
+                    VMTEST_SNAPSHOT_CACHE=str(golden) if policy == "golden" else "",
+                )
+            )
         if "desktop" in state:
             runs.extend(desktop_runs(work, state, cfg["max_parallel"], inputs))
         return finish(output, [*runs, host_run(work)])

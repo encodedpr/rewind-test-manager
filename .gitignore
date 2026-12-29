@@ -9,6 +9,9 @@ results/*
 /disks/
 /tests/rostests/*
 !/tests/rostests/README.md
+!/tests/rostests/network/
+/tests/rostests/network/*
+!/tests/rostests/network/*.c
 *.iso
 *.wim
 *.esd

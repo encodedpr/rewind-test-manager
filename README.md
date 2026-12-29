@@ -2,6 +2,8 @@
 
 Run pytest and ReactOS guest tests in disposable QEMU workers. Each worker restores a clean snapshot before each case. Reports are files on disk. No database is required.
 
+See the [guest client](guest/README.md) for the Python API and COM2 protocol, or the [script index](scripts/README.md) for command-line tools.
+
 ## Start here
 
 Use Python 3.11+ and pytest 8+. From the repository root, list tests or check the host without booting a guest.

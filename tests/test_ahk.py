@@ -57,9 +57,12 @@ class TestClipboard:
         """ReactOS/clipboard/1.copy_file — round trip one real CF_HDROP file."""
         guest = ahk_guest
         name = "clipboard_copy_file.txt"
-        path = guest("create " + name)
-        other = guest("create " + name + ".other")
-        assert path == "C:\\" + name and other == path + ".other"
+        # Fixture from copy_file.ahk by Edijs Kolesnikovics (2014), LGPL-2.1-or-later.
+        path = "C:\\" + name
+        other = path + ".other"
+        app = applications.Application(guest, {}, {})
+        for file in (path, other):
+            app.create(file, "file_contents\n")
         guest("clear")
         assert guest("read") == "EMPTY"
         guest("text " + name)
@@ -97,52 +100,75 @@ class TestPaint:
         from PIL import Image
 
         guest = ahk_guest
-        guest("start paint")
-        guest.foreground("paint")
-        guest("minimize paint")
-        guest("start calc")
-        original = guest.foreground("calc")
+        app = applications.Application(guest, {}, {})
+        system = app.system_info("system_dir")
+        path = r"C:\ActiveWnd.bmp"
+        assert not app.exists(path)
+
+        def foreground(pid, cls):
+            app.until(lambda: app.window_state(pid, cls), f"Missing {cls} window")
+            app.window(pid, cls, "focus")
+            app.until(lambda: "active" in app.window_state(pid, cls), f"Cannot focus {cls}")
+            app.sleep(0.4)  # Let the guest finish painting before QEMU captures the frame.
+            x, y, w, h = app.rect()
+            return x, y, x + w, y + h
+
+        def calculator():
+            pid = app.run(f'"{system}\\calc.exe"')
+            return pid, foreground(pid, "#32770")
+
+        paint = app.run(f'"{system}\\mspaint.exe"')
+        cls = "MSPaintApp"
+        foreground(paint, cls)
+        app.window(paint, cls, "minimize")
+        app.until(lambda: "minimized" in app.window_state(paint, cls), "Paint did not minimize")
+        calc, original = calculator()
         guest("clear")
         assert guest("read") == "EMPTY"
-        assert guest("saved") == "MISSING"
         expected = window_image(guest.screen("01-calculator"), original)
-        guest("alt-printscreen")
+        app.keys("!{PrintScreen}")
         guest.wait("read", "BITMAP %d %d" % expected.size)
-        guest("close calc")
-        guest("focus paint")
-        guest.foreground("paint")
+        app.window(calc, "#32770", "close")
+        foreground(paint, cls)
 
-        guest("command 254")  # Image > Attributes
-        guest.wait("dialog", "ATTRIBUTES")
+        def has(control):
+            return app.dialog(paint, control, "has") == "1"
+
+        def accept():
+            app.dialog(paint, 1, "click")  # IDOK
+            app.until(lambda: not has(0), "Paint dialog did not close")
+
+        def attributes():
+            app.window(paint, cls, "command", 254)
+            app.until(lambda: has(711) and has(712), "Missing Image Attributes controls")
+
+        attributes()
         for control in (711, 712):
-            guest(f"set {control} 10")
-        guest("accept")
-        guest.wait("dialog", "NONE")
-        guest("command 254")
-        guest.wait("dialog", "ATTRIBUTES")
-        assert guest("get 711") == guest("get 712") == "10"
-        guest("accept")
-        guest.wait("dialog", "NONE")
-        guest("command 224")  # Edit > Paste
-        guest("command 204")  # File > Save As
-        guest.wait("dialog", "SAVE")
-        guest("bmp")
-        guest("filename ActiveWnd.bmp")
-        guest("accept")
-        guest.wait("dialog", "NONE")
-        guest.wait("saved", "PRESENT")
+            app.dialog(paint, control, "edit", "10")
+        accept()
+        attributes()
+        assert app.dialog(paint, 711, "get") == app.dialog(paint, 712, "get") == "10"
+        accept()
+        app.window(paint, cls, "command", 224)  # Edit > Paste
+        app.window(paint, cls, "command", 204)  # File > Save As
+        file_type, combo, edit = 0x470, 0x47C, 0x480  # Win32 cmb1, cmb13 and edt1
+        app.until(lambda: has(file_type) and (has(combo) or has(edit)), "Missing Save As controls")
+        app.dialog(paint, file_type, "select", "*.bmp")
+        assert not app.exists(path)
+        app.dialog(paint, combo if has(combo) else edit, "set", path)
+        accept()
+        app.until(lambda: app.exists(path), "Paint did not save the bitmap")
         guest.screen("02-paint")
-        guest("close paint")
+        app.window(paint, cls, "close")
 
-        data = guest.bitmap()
+        data = app.read_bytes(path)
         (case_evidence / "ActiveWnd.bmp").write_bytes(data)
         with Image.open(io.BytesIO(data), formats=["BMP"]) as image:
             assert image.size == expected.size, "Expected just the Calculator window"
             saved = image.convert("RGB")
-        guest("start calc")
-        reopened = guest.foreground("calc")
+        calc, reopened = calculator()
         current = window_image(guest.screen("03-relaunched"), reopened)
-        guest("close calc")
+        app.window(calc, "#32770", "close")
         compare_bitmap(saved, current)
         compare_bitmap(saved, expected)
 

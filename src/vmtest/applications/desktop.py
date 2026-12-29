@@ -3,13 +3,14 @@ import ntpath
 import os
 import re
 import time
+from typing import NamedTuple
 
 import pytest
 
 
 _VK = dict(backspace=8, bs=8, tab=9, enter=13, shift=16, ctrl=17, alt=18,
            esc=27, escape=27, space=32, pgup=33, pgdn=34, end=35, home=36,
-           left=37, up=38, right=39, down=40, insert=45, ins=45, delete=46, delkey=46,
+           left=37, up=38, right=39, down=40, printscreen=44, insert=45, ins=45, delete=46, delkey=46,
            lwin=91, appskey=93, add=107, subtract=109, multiply=106, divide=111)
 _VK.update({f"f{i}": 111 + i for i in range(1, 25)})
 _VK["del"] = 46
@@ -33,6 +34,12 @@ def key_events(sequence):
     return events
 
 
+class ShellResult(NamedTuple):
+    returncode: int
+    output: str
+    truncated: bool
+
+
 class Application:
     def __init__(self, guest, suite, settings):
         self.guest = guest
@@ -42,9 +49,9 @@ class Application:
         if self.rpc("probe") != "1":
             raise RuntimeError("Rebuild the Python desktop CD with application controls")
 
-    def rpc(self, verb, *fields):
+    def rpc(self, verb, *fields, **options):
         args = [str(field).encode("utf8").hex() or "-" for field in fields]
-        answer = self.guest(" ".join(["appcmd", verb, *args]))
+        answer = self.guest(" ".join(["appcmd", verb, *args]), **options)
         return "" if answer == "-" else bytes.fromhex(answer).decode("utf8")
 
     def value(self, key):
@@ -69,6 +76,41 @@ class Application:
 
     def run(self, command):
         return int(self.rpc("run", command))
+
+    def shell(self, command, timeout=10):
+        """Run a trusted guest command. stdout and stderr share the same 8 KiB limit."""
+        if type(timeout) is not int or not 1 <= timeout <= 60:
+            raise ValueError("Guest timeout must be 1 to 60 seconds")
+        reply = self.rpc("shell", command, timeout, timeout=timeout)
+        header, newline, output = reply.partition("\n")
+        if not newline or not re.fullmatch(r"[0-9]+ [01]", header):
+            raise ValueError("Invalid guest shell reply")
+        code, truncated = header.split()
+        return ShellResult(int(code), output, truncated == "1")
+
+    def system_info(self, key):
+        return self.rpc("system", key)
+
+    def set_system(self, key, value):
+        self.rpc("system", key, value)
+
+    def env(self, name):
+        return self.rpc("env", name)
+
+    def set_env(self, name, value):
+        self.rpc("setenv", name, value)
+
+    def window_class(self, pid=0):
+        return self.rpc("window", pid, "", "class", "")
+
+    def window_state(self, pid=0, window_class=""):
+        return set(self.rpc("window", pid, window_class, "state", "").split())
+
+    def window(self, pid, window_class, action, value=""):
+        self.rpc("window", pid, window_class, action, value)
+
+    def dialog(self, pid, control, action, value=""):
+        return self.rpc("dialog", pid, control, action, value)
 
     def until(self, predicate, message, timeout=15):
         end = time.monotonic() + timeout
@@ -180,11 +222,30 @@ class Application:
     def read(self, path):
         return self.rpc("read", path)
 
+    def read_bytes(self, path):
+        return self.guest.read_bytes(path)
+
+    def listdir(self, path):
+        return self.rpc("listdir", path).splitlines()
+
+    def nt_list(self, path):
+        """Return the names and types in a guest Object Manager directory."""
+        return dict(row.split("\t") for row in self.rpc("objects", path).splitlines())
+
+    def move(self, src, dst):
+        self.rpc("move", src, dst)
+
+    def remove(self, path):
+        self.rpc("remove", path)
+
     def read_prefix(self, path):
         return self.rpc("prefix", path)
 
     def size(self, path):
         return int(self.rpc("size", path))
+
+    def create(self, path, text=""):
+        self.rpc("create", path, text)
 
     def write(self, path, text):
         self.rpc("write", path, text)

@@ -2,7 +2,7 @@
  * Each application request is one verb and up to four UTF-8 hex fields. "-" is empty.
  * COM2 is a byte stream: reject malformed requests before dispatching any input. */
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "ui.h"
 #include <tlhelp32.h>
 #include <errno.h>
 #include <stdio.h>
@@ -60,7 +60,7 @@ static BOOL encode(char *reply, size_t room)
     return TRUE;
 }
 
-static BOOL number(const WCHAR *s, int min, int max, int *out)
+BOOL number(const WCHAR *s, int min, int max, int *out)
 {
     WCHAR *end;
     errno = 0;
@@ -162,7 +162,7 @@ static BOOL running(const WCHAR *name)
     return (found || status == ERROR_NO_MORE_FILES) && boolean(found);
 }
 
-static BOOL transfer(const WCHAR *path, const WCHAR *content, BOOL prefix)
+static BOOL transfer(const WCHAR *path, const WCHAR *content, DWORD mode, BOOL prefix)
 {
     BOOL write = content != NULL;
     if (!local_path(path, write)) return FALSE;
@@ -173,7 +173,7 @@ static BOOL transfer(const WCHAR *path, const WCHAR *content, BOOL prefix)
         --length;
     }
     HANDLE file = CreateFileW(path, write ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ,
-                              NULL, write ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                              NULL, mode, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return FALSE;
     BOOL ok = GetFileType(file) == FILE_TYPE_DISK;
     if (write) {
@@ -332,7 +332,7 @@ static BOOL matches(HWND wnd, const WCHAR *title, const WCHAR *text)
     return search.found;
 }
 
-static BOOL activate(HWND wnd)
+BOOL activate(HWND wnd)
 {
     if (IsIconic(wnd)) ShowWindow(wnd, SW_RESTORE);
     if (GetForegroundWindow() == wnd || SetForegroundWindow(wnd)) return TRUE;
@@ -442,7 +442,7 @@ static BOOL keyboard(const WCHAR *keys, BOOL literal)
             if (key < 0) event.ki.dwFlags |= KEYEVENTF_KEYUP;
             event.ki.wVk = (WORD)labs(key);
             if ((event.ki.wVk >= VK_PRIOR && event.ki.wVk <= VK_DOWN) ||
-                event.ki.wVk == VK_INSERT || event.ki.wVk == VK_DELETE)
+                event.ki.wVk == VK_INSERT || event.ki.wVk == VK_DELETE || event.ki.wVk == VK_SNAPSHOT)
                 event.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
             keys = *end ? end + 1 : end;
         }
@@ -497,6 +497,30 @@ static BOOL dispatch(const char *op, WCHAR **a, int n)
 #define IS(verb, arity) (n == (arity) && !strcmp(op, (verb)))
     result[0] = 0;
     if (IS("probe", 0)) return boolean(TRUE);
+    if (IS("prepare", 0)) return prepare();
+    int pid, id, seconds;
+    if (IS("window", 4))
+        return number(a[0], 0, INT_MAX, &pid) &&
+               window_action(pid, a[1], a[2], a[3], result, COUNT(result));
+    if (IS("dialog", 4))
+        return number(a[0], 1, INT_MAX, &pid) && number(a[1], 0, 65535, &id) &&
+               dialog_action(pid, id, a[2], a[3], result, COUNT(result));
+    if (IS("system", 1) || IS("system", 2))
+        return system_info(a[0], a[1], result, COUNT(result));
+    if (IS("setenv", 2)) return SetEnvironmentVariableW(a[0], a[1]);
+    if (IS("objects", 1)) return list_objects(a[0], result, COUNT(result));
+    if (IS("listdir", 1))
+        return local_path(a[0], FALSE) && list_directory(a[0], result, COUNT(result));
+    if (IS("move", 2))
+        return local_path(a[0], TRUE) && local_path(a[1], TRUE) && MoveFileW(a[0], a[1]);
+    if (IS("remove", 1)) {
+        if (!local_path(a[0], TRUE) || !a[0][3]) return FALSE;
+        DWORD attr = GetFileAttributesW(a[0]);
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
+        return (attr & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(a[0]) : DeleteFileW(a[0]);
+    }
+    if (IS("shell", 2))
+        return number(a[1], 1, 60, &seconds) && shell(a[0], seconds * 1000, result, COUNT(result));
     if (IS("run", 1)) return launch(a[0]);
     if (IS("running", 1)) return running(a[0]);
     if (IS("exists", 1) || IS("size", 1)) {
@@ -510,8 +534,9 @@ static BOOL dispatch(const char *op, WCHAR **a, int n)
         swprintf(result, COUNT(result), L"%lu", data.nFileSizeLow);
         return TRUE;
     }
-    if (IS("read", 1) || IS("prefix", 1)) return transfer(a[0], NULL, IS("prefix", 1));
-    if (IS("write", 2)) return transfer(a[0], a[1], FALSE);
+    if (IS("read", 1) || IS("prefix", 1)) return transfer(a[0], NULL, OPEN_EXISTING, IS("prefix", 1));
+    if (IS("write", 2)) return transfer(a[0], a[1], CREATE_ALWAYS, FALSE);
+    if (IS("create", 2)) return transfer(a[0], a[1], CREATE_NEW, FALSE);
     if (IS("copy", 2))
         return local_path(a[0], FALSE) && local_path(a[1], TRUE) && CopyFileW(a[0], a[1], FALSE);
     if (IS("mkdir", 1)) return local_path(a[0], TRUE) && directory(a[0]);
@@ -575,7 +600,12 @@ void application_command(char *command, char *reply, size_t room)
         part = next;
     }
     SetLastError(ERROR_SUCCESS);
-    if (!prepare() || !dispatch(command, args, argc))
+    if (!strcmp(command, "fetch") && argc == 1 && local_path(args[0], FALSE)) {
+        send_file(args[0]);
+        reply[0] = 0;  /* The binary response includes its own header. */
+        return;
+    }
+    if (!dispatch(command, args, argc))
         snprintf(reply, room, "ERROR application %.24s (%lu)", command, GetLastError());
     else if (!encode(reply, room))
         strcpy(reply, "ERROR application reply too large");

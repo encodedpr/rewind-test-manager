@@ -1,7 +1,4 @@
-/* Guest-only Win32 operations. Python selects commands and evaluates results.
- * Behavioral reference: ahk_tests/ReactOS/clipboard/copy_file.ahk, Edijs
- * Kolesnikovics (2014), LGPL-2.1-or-later. Independent implementation.
- */
+/* Inspect the clipboard or place a guest path on it as text or CF_HDROP. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
@@ -20,19 +17,6 @@ static BOOL safe_name(const char *name)
         return FALSE;
     return !(stem == 4 && name[3] >= '0' && name[3] <= '9' &&
              (!_strnicmp(name, "COM", 3) || !_strnicmp(name, "LPT", 3)));
-}
-
-static BOOL create_file(const char *path)
-{
-    static const char content[] = "file_contents\n";
-    DWORD written;
-    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE)
-        return FALSE;
-    BOOL ok = WriteFile(file, content, sizeof(content) - 1, &written, NULL) &&
-              written == sizeof(content) - 1;
-    return CloseHandle(file) && ok;
 }
 
 static BOOL put_path(UINT format, const char *path)
@@ -100,11 +84,10 @@ int clipboard_command(const char *cmd, char *reply, size_t capacity)
     char path[MAX_PATH], line[MAX_PATH + 32] = "OK";
     size_t verb = strcspn(cmd, " ");
     const char *name = cmd + verb;
-    BOOL create = verb == 6 && !strncmp(cmd, "create", verb);
     BOOL text = verb == 4 && !strncmp(cmd, "text", verb);
     BOOL drop = verb == 4 && !strncmp(cmd, "drop", verb);
     BOOL read = verb == 4 && !strncmp(cmd, "read", verb);
-    if (create || text || drop) {
+    if (text || drop) {
         if (!*name || !safe_name(name + 1)) {
             snprintf(reply, capacity, "ERROR basename");
             return 1;
@@ -117,33 +100,26 @@ int clipboard_command(const char *cmd, char *reply, size_t capacity)
         return 1;
     }
 
-    if (create) {
-        if (capacity < strlen(path) + 4 || !create_file(path))
-            snprintf(line, sizeof(line), "ERROR create");
-        else
-            snprintf(line, sizeof(line), "OK %s", path);
-    } else {
-        if (drop) {
-            DWORD attrs = GetFileAttributesA(path);
-            if (attrs == INVALID_FILE_ATTRIBUTES ||
-                (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-                snprintf(reply, capacity, "ERROR file");
-                return 1;
-            }
-        }
-        if (!owner)
-            owner = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 0, 0, NULL, NULL,
-                                  GetModuleHandleA(NULL), NULL);
-        if (!owner || !OpenClipboard(owner)) {
-            snprintf(reply, capacity, "ERROR open");
+    if (drop) {
+        DWORD attrs = GetFileAttributesA(path);
+        if (attrs == INVALID_FILE_ATTRIBUTES ||
+            (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            snprintf(reply, capacity, "ERROR file");
             return 1;
         }
-        BOOL ok = read ? read_clipboard(line, sizeof(line)) : EmptyClipboard();
-        if (ok && (text || drop))
-            ok = put_path(text ? CF_TEXT : CF_HDROP, path);
-        if (!CloseClipboard() || !ok)
-            snprintf(line, sizeof(line), "ERROR clipboard");
     }
+    if (!owner)
+        owner = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 0, 0, NULL, NULL,
+                              GetModuleHandleA(NULL), NULL);
+    if (!owner || !OpenClipboard(owner)) {
+        snprintf(reply, capacity, "ERROR open");
+        return 1;
+    }
+    BOOL ok = read ? read_clipboard(line, sizeof(line)) : EmptyClipboard();
+    if (ok && (text || drop))
+        ok = put_path(text ? CF_TEXT : CF_HDROP, path);
+    if (!CloseClipboard() || !ok)
+        snprintf(line, sizeof(line), "ERROR clipboard");
     snprintf(reply, capacity, "%s", strlen(line) < capacity ? line : "ERROR capacity");
     return 1;
 }

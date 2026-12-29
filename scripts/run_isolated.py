@@ -1,36 +1,52 @@
 """Run isolated ReactOS tests and host checks on a Linux worker."""
 
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 
-from run_all import desktop_profile, desktop_runs, finish, global_progress, pytest_run, read
 from pack_rostests import sha256
+from run_all import desktop_profile, desktop_runs, finish, global_progress, pytest_run, read
+
 from vmtest.config import REPO_ROOT, native_settings
+from vmtest.job_control import (
+    LAB_SUITES,
+    app_suites,
+    lab_suites,
+    native_nodes,
+    selected_nodes,
+    validate_tests,
+)
 from vmtest.rostests import catalog, plan, visible_cases
-from vmtest.job_control import LAB_SUITES, lab_suites, app_suites, native_nodes, selected_nodes, validate_tests
 
 
 def verify(image, settings):
+    """Check the packed suite list, revision and digest against the active test catalog."""
     cases, digest, dispatch = plan(image, settings)
     registry = catalog()
     if not dispatch or cases != visible_cases(registry):
         raise ValueError("Expected an all-visible dispatch CD")
     commit = registry["reactos_commit"]
-    if (not re.fullmatch("[a-f0-9]{40}", commit)
-            or read(image.with_name("build.json"))["reactos_commit"] != commit):
+    if (
+        not re.fullmatch("[a-f0-9]{40}", commit)
+        or read(image.with_name("build.json"))["reactos_commit"] != commit
+    ):
         raise ValueError("Catalog and CD must share a revision")
     if image.suffix != ".iso" or not image.stat().st_size or sha256(image) != digest:
         raise ValueError("CD does not match its manifest")
-    return dict(arch=registry["arch"], reactos_commit=commit, native_cases=len(cases), iso_sha256=digest)
+    return {
+        "arch": registry["arch"],
+        "reactos_commit": commit,
+        "native_cases": len(cases),
+        "iso_sha256": digest,
+    }
 
 
 def check_disk(path):
@@ -47,8 +63,11 @@ def failed_nodes(report, commit, arch):
         if row["outcome"] != "failed" or not row.get("native_selected"):
             continue
         node = row["nodeid"]
-        if (row.get("target") != target or row.get("reactos_commit") != commit
-                or not re.fullmatch(r"tests/test_rostests\.py::\w+::test_\w+", node)):
+        if (
+            row.get("target") != target
+            or row.get("reactos_commit") != commit
+            or not re.fullmatch(r"tests/test_rostests\.py::\w+::test_\w+", node)
+        ):
             raise ValueError(f"Unexpected failed test or revision in {report}")
         nodes.append(node)
     if not nodes or len(set(nodes)) != len(nodes):
@@ -69,22 +88,33 @@ def run_apps(image, tmp, cache, workers, job, profile=None, selected=None, suite
         desktop_profile(image, profile, app_cache, tmp / "installed.toml", native_settings())
     finally:
         os.environ.pop("VMTEST_AHK_CONFIG", None)
-    state = dict(desktop=str(image), app_livecd=True, scratch=str(tmp), app_nodes=selected, app_suites=suites)
-    return desktop_runs(tmp, state, workers, dict(VMTEST_JOB_ID=job or ""))
+    state = {
+        "desktop": str(image),
+        "app_livecd": True,
+        "scratch": str(tmp),
+        "app_nodes": selected,
+        "app_suites": suites,
+    }
+    return desktop_runs(tmp, state, workers, {"VMTEST_JOB_ID": job or ""})
 
 
 def lab_plan(suites):
+    """Collect without booting guests so the scheduler knows each workload's VM count."""
     import pytest
+
     from vmtest.lab import workloads
 
     class Selection:
         def pytest_collection_finish(self, session):
-            self.groups = workloads(item for item in session.items
-                                    if "lab/" + item.path.stem.removeprefix("test_") in suites)
+            self.groups = workloads(
+                item for item in session.items if "lab/" + item.path.stem.removeprefix("test_") in suites
+            )
 
     selection = Selection()
-    status = pytest.main(["--collect-only", "-qq", "-c", "/lab/suite/pyproject.toml",
-                          "/lab/suite/vmtests"], plugins=[selection])
+    status = pytest.main(
+        ["--collect-only", "-qq", "-c", "/lab/suite/pyproject.toml", "/lab/suite/vmtests"],
+        plugins=[selection],
+    )
     if status or not selection.groups:
         raise RuntimeError(f"Lab collection failed or empty (pytest exit {status})")
     return selection.groups
@@ -135,23 +165,44 @@ def retry_lab(groups, report, revision):
 
 def run_lab(work, tmp, build, revision, suites, job, workers, failed_from=None):
     """One private media directory and pytest process per independent boot."""
-    values = dict(build=build, workspace="/lab/inputs", gcc=shutil.which("i686-w64-mingw32-gcc"),
-                  qemu=shutil.which("qemu-system-i386"))
+    values = {
+        "build": build,
+        "workspace": "/lab/inputs",
+        "gcc": shutil.which("i686-w64-mingw32-gcc"),
+        "qemu": shutil.which("qemu-system-i386"),
+    }
     if not all(values.values()):
         raise RuntimeError("Live lab requires i386 QEMU and MinGW")
 
     def execute(name, chosen):
         with tempfile.TemporaryDirectory(prefix="vmtests-", dir=tmp) as scratch:
             config = Path(scratch) / "live.toml"
-            config.write_text("[lab]\n" + "".join(f"{k}={json.dumps(v)}\n" for k,v in values.items()), encoding="utf8")
-            nodes = ["-p", "vmtest.lab", "-c", "/lab/suite/pyproject.toml",
-                     *("/lab/suite/" + node for node in chosen)]
-            return pytest_run(work, name, nodes, PYTHONPATH="/ci/src:/ci/scripts:/lab/suite",
-                              VMTEST_WORKER=name.rsplit("-", 1)[0], ROUTER_QA_LIVE="1",
-                              ROUTER_QA_CONFIG=str(config), ROUTER_QA_OUTPUT=scratch,
-                              VMTEST_SLOT_SOCKET="/lab-slots", VMTEST_LAB_BUILD=build, VMTEST_JOB_ID=job or "",
-                              VMTEST_LAB_REVISION=revision, VMTEST_LAB_SUITES=json.dumps(suites),
-                              VMTEST_MAX_WORKERS=str(workers))
+            config.write_text(
+                "[lab]\n" + "".join(f"{k}={json.dumps(v)}\n" for k, v in values.items()), encoding="utf8"
+            )
+            nodes = [
+                "-p",
+                "vmtest.lab",
+                "-c",
+                "/lab/suite/pyproject.toml",
+                *("/lab/suite/" + node for node in chosen),
+            ]
+            return pytest_run(
+                work,
+                name,
+                nodes,
+                PYTHONPATH="/ci/src:/ci/scripts:/lab/suite",
+                VMTEST_WORKER=name.rsplit("-", 1)[0],
+                ROUTER_QA_LIVE="1",
+                ROUTER_QA_CONFIG=str(config),
+                ROUTER_QA_OUTPUT=scratch,
+                VMTEST_SLOT_SOCKET="/lab-slots",
+                VMTEST_LAB_BUILD=build,
+                VMTEST_JOB_ID=job or "",
+                VMTEST_LAB_REVISION=revision,
+                VMTEST_LAB_SUITES=json.dumps(suites),
+                VMTEST_MAX_WORKERS=str(workers),
+            )
 
     groups = lab_plan(suites)
     if failed_from is not None:
@@ -163,7 +214,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--failed-from", type=Path, help="Retry only native failures from this summary.json")
+    selection.add_argument(
+        "--failed-from", type=Path, help="Retry only native failures from this summary.json"
+    )
     selection.add_argument("--selection", type=Path, help="JSON array of exact native pytest node IDs")
     parser.add_argument("--test-policy", type=Path, help="Target module defaults and suite exceptions")
     parser.add_argument("--app-settings", type=Path, help="Private desktop and suite options")
@@ -172,8 +225,12 @@ def main(argv=None):
     selection.add_argument("--apps-only", action="store_true", help="Use the positional ISO as an App CD")
     parser.add_argument("--snapshot-cache", type=Path, help="Private directory for this target and build")
     parser.add_argument("--revision", help="Require this exact ReactOS commit")
-    parser.add_argument("--catalog", type=Path, default=os.getenv("VMTEST_ROSTESTS_CATALOG"),
-                        help="Default: VMTEST_ROSTESTS_CATALOG or adjacent catalog.json")
+    parser.add_argument(
+        "--catalog",
+        type=Path,
+        default=os.getenv("VMTEST_ROSTESTS_CATALOG"),
+        help="Default: VMTEST_ROSTESTS_CATALOG or adjacent catalog.json",
+    )
     parser.add_argument("--slot-socket", choices=["/vm-slots"])
     parser.add_argument("--workers", type=int, choices=range(1, 100), metavar="1..99", default=4)
     parser.add_argument("--max-workers", type=int, choices=range(1, 100), metavar="1..99")
@@ -206,7 +263,11 @@ def main(argv=None):
         parser.error(f"Both {emulator} and qemu-img must be on PATH")
     if args.accel == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
         parser.error("KVM was requested but /dev/kvm is unavailable")
-    policy = validate_tests(read(args.test_policy), "reactos" if arch == "i386" else "ros-amd64") if args.test_policy else None
+    policy = (
+        validate_tests(read(args.test_policy), "reactos" if arch == "i386" else "ros-amd64")
+        if args.test_policy
+        else None
+    )
     profile_path = args.app_settings.resolve(strict=True) if args.app_settings else None
     app_nodes = read(args.app_selection) if args.app_selection else None
     if args.app_selection and not (args.apps_only or args.apps_iso):
@@ -219,7 +280,8 @@ def main(argv=None):
     settings = work / "native.toml"
     job_profile = os.getenv("VMTEST_JOB_PROFILE")
     profile = Path(job_profile).read_text(encoding="ascii") if job_profile else "[rostests]"
-    settings.write_text(f"""{profile}
+    settings.write_text(
+        f"""{profile}
 arch = "{arch}"
 native_dirs = []
 max_parallel = {args.workers}
@@ -228,11 +290,22 @@ qemu = {json.dumps(qemu)}
 qemu_img = {json.dumps(img)}
 vboxmanage = ""
 screenshot_on_failure = false
-""", encoding="utf8")
+""",
+        encoding="utf8",
+    )
     lab_build = os.environ.get("VMTEST_LAB_BUILD")
-    lab = (lab_suites(policy) if policy else list(LAB_SUITES)) if (
-        lab_build and arch == "i386" and not previous and not args.selection and not args.apps_only
-        and not args.app_selection) else []
+    lab = (
+        (lab_suites(policy) if policy else list(LAB_SUITES))
+        if (
+            lab_build
+            and arch == "i386"
+            and not previous
+            and not args.selection
+            and not args.apps_only
+            and not args.app_selection
+        )
+        else []
+    )
     job = os.environ.get("VMTEST_JOB_ID")
     if job and not re.fullmatch("[0-9a-f]{64}", job):
         parser.error("Invalid job ID")
@@ -241,27 +314,47 @@ screenshot_on_failure = false
             del os.environ[key]
     if args.slot_socket:
         os.environ["VMTEST_SLOT_SOCKET"] = args.slot_socket
-    os.environ.update(HOME=str(results), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp),
-                      PYTHONIOENCODING="utf8", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-                      VMTEST_TARGETS=str(work / "no-targets.toml"),
-                      VMTEST_ROSTESTS_CONFIG=str(settings), VMTEST_ROSTESTS_CATALOG=str(registry))
+    os.environ.update(
+        HOME=str(results),
+        TMPDIR=str(tmp),
+        TMP=str(tmp),
+        TEMP=str(tmp),
+        PYTHONIOENCODING="utf8",
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        VMTEST_TARGETS=str(work / "no-targets.toml"),
+        VMTEST_ROSTESTS_CONFIG=str(settings),
+        VMTEST_ROSTESTS_CATALOG=str(registry),
+    )
     desktop = image if args.apps_only else args.apps_iso
     if desktop:
         desktop = desktop.resolve(strict=True)
         manifest = read(desktop.with_name("build.json"))
-        if (arch != "i386" or manifest["arch"] != arch or "assets" not in manifest
-                or manifest["reactos_commit"] != read(registry)["reactos_commit"]
-                or not re.fullmatch("[0-9a-f]{40}", manifest["reactos_commit"])
-                or sha256(desktop) != manifest["sha256"][desktop.name]):
+        if (
+            arch != "i386"
+            or manifest["arch"] != arch
+            or "assets" not in manifest
+            or manifest["reactos_commit"] != read(registry)["reactos_commit"]
+            or not re.fullmatch("[0-9a-f]{40}", manifest["reactos_commit"])
+            or sha256(desktop) != manifest["sha256"][desktop.name]
+        ):
             raise ValueError("Desktop CD must match the i386 test revision and digest")
-    state = (dict(arch=arch, reactos_commit=manifest["reactos_commit"], native_cases=0)
-             if args.apps_only else verify(image, native_settings()))
+    state = (
+        {"arch": arch, "reactos_commit": manifest["reactos_commit"], "native_cases": 0}
+        if args.apps_only
+        else verify(image, native_settings())
+    )
     if desktop:
         state["apps_sha256"] = manifest["sha256"][desktop.name]
     if args.revision and state["reactos_commit"] != args.revision:
         raise ValueError("CD revision does not match the requested push")
-    state.update(coverage="incomplete", unavailable=["private desktops", "installer VMs", "router lab"],
-                 accel=args.accel, max_workers=maximum, workers=args.workers, catalog_sha256=sha256(registry))
+    state.update(
+        coverage="incomplete",
+        unavailable=["private desktops", "installer VMs", "router lab"],
+        accel=args.accel,
+        max_workers=maximum,
+        workers=args.workers,
+        catalog_sha256=sha256(registry),
+    )
     if lab:
         state["unavailable"].remove("router lab")
         state["lab_suites"] = lab
@@ -302,20 +395,34 @@ screenshot_on_failure = false
             (tmp / "batch").write_text(output.name, encoding="ascii")
         runs = []
         if not args.apps_only and nodes:
-            runs.append(pytest_run(work, "native", nodes, VMTEST_ROSTESTS_ISO=str(image),
-                                   VMTEST_JOB_ID=job or "", VMTEST_MAX_WORKERS=str(maximum),
-                                   VMTEST_SNAPSHOT_CACHE=str(cache) if cache else ""))
+            runs.append(
+                pytest_run(
+                    work,
+                    "native",
+                    nodes,
+                    VMTEST_ROSTESTS_ISO=str(image),
+                    VMTEST_JOB_ID=job or "",
+                    VMTEST_MAX_WORKERS=str(maximum),
+                    VMTEST_SNAPSHOT_CACHE=str(cache) if cache else "",
+                )
+            )
         if desktop:
             runs.extend(run_apps(desktop, tmp, cache, args.workers, job, profile_path, app_nodes, suites))
             if job:
-                (output / "app-job.json").write_text(json.dumps(dict(job_id=job, sha=state["reactos_commit"])))
+                (output / "app-job.json").write_text(
+                    json.dumps({"job_id": job, "sha": state["reactos_commit"]})
+                )
         if lab:
             runs.extend(run_lab(work, tmp, lab_build, state["reactos_commit"], lab, job, args.workers))
         os.environ.pop("VMTEST_SLOT_SOCKET", None)
         os.environ.pop("VMTEST_ROSTESTS_CATALOG")
         os.environ.pop("VMTEST_ROSTESTS_CONFIG")
         if not previous and not args.selection and not args.apps_only:
-            runs.append(pytest_run(work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"]))
+            runs.append(
+                pytest_run(
+                    work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"]
+                )
+            )
         code = finish(output, runs)
         if job:
             (tmp / "reported").touch(exist_ok=False)

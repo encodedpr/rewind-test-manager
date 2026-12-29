@@ -153,6 +153,7 @@ def test_complete_applications_inventory():
 
 def test_applications_input_and_rpc_preserve_whitespace():
     from vmtest.applications.desktop import Application, key_events
+    assert key_events("!{PrintScreen}") == [18, 44, -44, -18]
     assert key_events("^a{Down 2}") == [17, 65, -65, -17, 40, -40, 40, -40]
     with pytest.raises(ValueError):
         key_events("{UNKNOWN}")
@@ -239,11 +240,12 @@ def test_installed_shell_paths_override_synthetic_livecd_paths(monkeypatch):
     from unittest.mock import Mock
     from vmtest import applications
     app = Mock()
-    app.rpc.return_value = r"C:\AppData"
+    app.env.return_value = r"C:\AppData"
     app.reg.side_effect = lambda hive, key, name: "C:\\Users\\Administrator\\" + name
     monkeypatch.setattr(applications, "Application", lambda *args: app)
     monkeypatch.setattr(applications, "installed_settings", lambda: {"target": "reactos"})
     applications.exercise(None, "test", "1.install", {"exe": "app.exe"}, {})
+    app.rpc.assert_called_once_with("prepare")
     assert app.settings["appdata"] == r"C:\Users\Administrator\AppData"
     assert app.settings["desktop"] == r"C:\Users\Administrator\Desktop"
     applications.exercise(None, "test", "1.install", {"exe": "app.exe"}, {"desktop": r"C:\custom"})

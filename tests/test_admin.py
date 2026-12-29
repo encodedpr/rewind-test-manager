@@ -54,6 +54,8 @@ def test_settings_access(tmp_path, monkeypatch):
             code, page = request("/admin/")
             assert code == 200 and 'type="password"' in page and "reactos.git" not in page
             assert '<fieldset id="options" disabled hidden>' in page
+            for label in ("Move up", "Move down", "Stop job", "Delete past run", "Review report"):
+                assert label in page
             url = "/admin/settings"
             headers = {"X-Rewind-Admin": "1"}
             login = dict(password=password)
@@ -72,6 +74,8 @@ def test_settings_access(tmp_path, monkeypatch):
             preview = json.loads(body)["cleanup"]
             assert preview["total"] == 7
             assert [x["path"] for x in preview["candidates"]] == ["build/jobs/"+"a"*40]
+            assert json.loads(body)["history"] == []
+            assert json.loads(body)["jobs"][0]["position"] == 1
             current = json.loads(body)["settings"]
             start = dict(action="start", job=key, target="reactos", selection="all")
             assert request(url, dict(password="wrong", command=start), **headers)[0] == 403
@@ -86,11 +90,17 @@ def test_settings_access(tmp_path, monkeypatch):
             changed = dict(current, workers=3, case_timeout_s=125, workspace="build/jobs-new")
             changed["targets"] = {"small": dict(current["targets"]["reactos"], memory_mb=512)}
             changed["push_target"] = "small"
+            windows = json.loads(body)["catalogs"]["systems"]["win7-x86"]
+            windows["modules"]["wine"] = True
+            changed["targets"]["legacy"] = dict(os="win7-x86", tests=windows, enabled=False)
             changed["targets"]["small"]["tests"] = dict(current["targets"]["reactos"]["tests"],
                 suites={f"demo{i}_apitest.exe":False for i in range(200)})
             edit = dict(login, settings=changed, previous=current)
             assert request(url, dict(edit, password="wrong"), **headers)[0] == 403
             assert request(url, dict(edit, settings=dict(changed, mirror="../private")), **headers)[0] == 400
+            enabled_windows = dict(current["targets"]["w2k3"], enabled=True)
+            invalid = dict(changed, targets=dict(changed["targets"], server=enabled_windows))
+            assert request(url, dict(edit, settings=invalid), **headers)[0] == 400
             assert admin.load() == current
             assert request(url, edit, **headers)[0] == 200
             assert admin.load() == changed
@@ -157,7 +167,30 @@ def test_apps_default_on_only_for_reactos_i386():
     target["apps"] = False
     admin.validate(admin.upgrade(cfg, "i386"))
     assert target["tests"]["modules"]["apps"] is False
-    assert cfg["targets"]["w2k3"]["tests"]["modules"] == {"apps":True}
+    assert cfg["targets"]["w2k3"]["tests"]["modules"] == {"apps":True, "wine":False, "api":False}
     cfg["targets"]["ros-amd64"]["tests"]["modules"]["apps"] = True
+    with pytest.raises(ValueError):
+        admin.validate(cfg)
+
+
+@pytest.mark.parametrize("system", ["w2k3", "xp-sp3", "win7-x86"])
+def test_windows_profile_selection_and_provisioning(system):
+    from vmtest import admin, job_control
+
+    cfg = admin.defaults()
+    profile = cfg["targets"][system]
+    assert not profile["enabled"]
+    tests = profile["tests"]
+    assert set(tests["modules"]) == {"wine", "api", "apps"}
+    tests["modules"].update(wine=True, api=True)
+    assert "ReactOS/Paint" not in job_control.app_suites(tests)
+    tests["suites"]["kernel32_winetest.exe"] = False
+    assert admin.validate(cfg)
+    for name in ("kmtest.exe", "lab/kernel", "ReactOS/Paint", "custom.exe"):
+        tests["suites"][name] = True
+        with pytest.raises(ValueError):
+            admin.validate(cfg)
+        del tests["suites"][name]
+    profile["enabled"] = True
     with pytest.raises(ValueError):
         admin.validate(cfg)

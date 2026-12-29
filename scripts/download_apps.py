@@ -1,14 +1,15 @@
 """Populate a private Apps directory from an operator-reviewed SHA-256 list."""
+
 import argparse
-from collections import Counter
 import hashlib
-import os
 import ntpath
-from pathlib import Path, PureWindowsPath
+import os
 import re
 import shutil
 import tempfile
 import tomllib
+from collections import Counter
+from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
@@ -34,6 +35,7 @@ def digest(path):
 
 
 def sync(manifest, folder, timeout=60):
+    """Verify existing files first and publish new downloads only after the digest matches."""
     folder.mkdir(parents=True, exist_ok=True)
     states = {}
     seen = set()
@@ -44,12 +46,25 @@ def sync(manifest, folder, timeout=60):
         path = folder / name
         parsed = urlsplit(url)
         manual = sha == url == "-"
-        if (not re.fullmatch(r'[^.<>:"/\\|?*\x00-\x1f][^<>:"/\\|?*\x00-\x1f]*', name)
-                or name.endswith(".") or name.casefold() in seen
-                or (ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved())
-                or path.is_symlink() or path.resolve().parent != folder.resolve()
-                or not manual and (not re.fullmatch("[0-9a-f]{64}", sha) or parsed.scheme != "https"
-                                   or not parsed.hostname or parsed.username is not None)):
+        if (
+            not re.fullmatch(r'[^.<>:"/\\|?*\x00-\x1f][^<>:"/\\|?*\x00-\x1f]*', name)
+            or name.endswith(".")
+            or name.casefold() in seen
+            or (
+                ntpath.isreserved(name)
+                if hasattr(ntpath, "isreserved")
+                else PureWindowsPath(name).is_reserved()
+            )
+            or path.is_symlink()
+            or path.resolve().parent != folder.resolve()
+            or not manual
+            and (
+                not re.fullmatch("[0-9a-f]{64}", sha)
+                or parsed.scheme != "https"
+                or not parsed.hostname
+                or parsed.username is not None
+            )
+        ):
             raise ValueError(f"Invalid package entry at line {i}")
         seen.add(name.casefold())
         try:
@@ -78,7 +93,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     lab = tomllib.loads(args.config.read_text(encoding="utf8"))
     os.chdir(Path(__file__).resolve().parents[1])
-    states = sync(Path(lab.get("packages", "packages.txt")), Path(lab["apps"]), lab.get("download_timeout_s", 60))
+    states = sync(
+        Path(lab.get("packages", "packages.txt")), Path(lab["apps"]), lab.get("download_timeout_s", 60)
+    )
     for name, state in states.items():
         if state not in ("verified", "downloaded"):
             print(state, name)

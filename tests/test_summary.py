@@ -800,6 +800,9 @@ def test_history_shows_profile_commit_and_expandable_modules(tmp_path):
     page = run_index.index_page(rows)
     assert "Fix <test>" not in page
     assert "module-list" in page and "OS / VM settings" not in page
+    assert "run.profile||'Not recorded'" in page
+    assert "run.profile.toLowerCase()" not in page
+    assert page.count("indexRuns();") == 2
 
 
 def test_history_boot_error_uses_only_matching_staged_cd(tmp_path):

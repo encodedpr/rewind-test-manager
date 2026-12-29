@@ -1,12 +1,10 @@
 /* One-shot Win32 adapter on the tagged disposable LiveCD. No test sequencing. */
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <stdio.h>
 #include <string.h>
 
-int clipboard_command(const char *, char *, size_t);
-int window_command(const char *, char *, size_t);
-void application_command(char *, char *, size_t);
+#include "ui.h"
+
 static HANDLE port;
 
 static void send_bytes(const void *buf, DWORD size)
@@ -27,25 +25,32 @@ static void send_line(const char *message)
     send_bytes("\n", 1);
 }
 
-static void send_bitmap(void)
+void send_file(const WCHAR *path)
 {
     BYTE buffer[4096];
     char line[48];
     DWORD n;
-    HANDLE file = CreateFileA("C:\\ActiveWnd.bmp", GENERIC_READ, FILE_SHARE_READ,
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ,
                               NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
-        send_line("ERROR open bitmap");
+        send_line("ERROR open file");
         return;
     }
-    DWORD size = GetFileSize(file, NULL);
-    if (!size || size > 4194304) {
-        send_line("ERROR bitmap size");
+    LARGE_INTEGER length;
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &length) ||
+        length.QuadPart < 0 || length.QuadPart > 4194304) {
+        send_line("ERROR file size");
     } else {
+        DWORD size = length.LowPart;
         snprintf(line, sizeof(line), "OK %lu", size);
         send_line(line);
-        while (ReadFile(file, buffer, sizeof(buffer), &n, NULL) && n)
+        /* Once the length is on the wire, a short read invalidates the stream. */
+        while (size) {
+            if (!ReadFile(file, buffer, min(size, sizeof(buffer)), &n, NULL) || !n)
+                ExitProcess(3);
             send_bytes(buffer, n);
+            size -= n;
+        }
     }
     CloseHandle(file);
 }
@@ -69,8 +74,10 @@ int main(void)
         if (len <= 2 || len >= sizeof(path) || lstrcmpiA(path + 2, "\\ReactOS"))
             return 1;
     }
-    if (!SetCurrentDirectoryA(path) || !SetCurrentDirectoryA("bin") ||
-        GetFileAttributesA("ui.tag") == INVALID_FILE_ATTRIBUTES)
+    if (!SetCurrentDirectoryA(path) || !SetCurrentDirectoryA("bin"))
+        return 1;
+    DWORD tag = GetFileAttributesA("ui.tag");
+    if (tag == INVALID_FILE_ATTRIBUTES || (tag & FILE_ATTRIBUTE_DIRECTORY))
         return 1;
     port = CreateFileA("\\\\.\\COM2", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     config.DCBlength = sizeof(config);
@@ -81,7 +88,7 @@ int main(void)
     config.XoffChar = 19;
     if (port == INVALID_HANDLE_VALUE || !SetCommState(port, &config))
         return 2;
-    send_line("READY vmtest-ui/3");
+    send_line("READY vmtest-ui/4");
     for (;;) {
         unsigned i = 0;
         DWORD got;
@@ -97,24 +104,8 @@ int main(void)
         strcpy(reply, "OK");
         if (!strncmp(cmd, "appcmd ", 7)) {
             application_command(cmd + 7, reply, sizeof(reply));
-        } else if (!strcmp(cmd, "bitmap")) {
-            send_bitmap();
-            continue;
-        } else if (!strcmp(cmd, "saved")) {
-            strcpy(reply, GetFileAttributesA("C:\\ActiveWnd.bmp") == INVALID_FILE_ATTRIBUTES
-                          ? "OK MISSING" : "OK PRESENT");
-        } else if (!strcmp(cmd, "alt-printscreen")) {
-            INPUT keys[4] = {0};
-            for (int j = 0; j < 4; ++j) {
-                keys[j].type = INPUT_KEYBOARD;
-                keys[j].ki.wVk = (j == 0 || j == 3) ? VK_MENU : VK_SNAPSHOT;
-                keys[j].ki.dwFlags = (j >= 2 ? KEYEVENTF_KEYUP : 0) |
-                    (keys[j].ki.wVk == VK_SNAPSHOT ? KEYEVENTF_EXTENDEDKEY : 0);
-            }
-            if (SendInput(4, keys, sizeof(INPUT)) != 4)
-                strcpy(reply, "ERROR SendInput");
-        } else if (!clipboard_command(cmd, reply, sizeof(reply)) &&
-                   !window_command(cmd, reply, sizeof(reply))) {
+            if (!reply[0]) continue;
+        } else if (!clipboard_command(cmd, reply, sizeof(reply))) {
             strcpy(reply, "ERROR unknown command");
         }
         reply[strcspn(reply, "\r\n")] = 0;

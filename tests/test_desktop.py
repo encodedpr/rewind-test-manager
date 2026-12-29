@@ -21,7 +21,7 @@ def test_desktop_requires_its_own_iso(monkeypatch, tmp_path):
 def test_clipboard_port_rejects_wrong_payload(result):
     import test_ahk
     path = r"C:\clipboard_copy_file.txt"
-    responses = iter([path, path + ".other", "", "EMPTY", "", "TEXT " + path,
+    responses = iter(["31", "-", "-", "", "EMPTY", "", "TEXT " + path,
                       "", "DROP 1 " + path + ".other", "",
                       result + " " + path + (".other" if result == "DROP 1" else "")])
     with pytest.raises(AssertionError):
@@ -33,10 +33,11 @@ def test_ui_transport_waits_for_echo_before_sending_more(tmp_path):
     from vmtest.hv.ahk import Desktop
     sent = []
     guest = Desktop(None, SimpleNamespace(sendall=sent.append), BytesIO(b"cx"), tmp_path)
-    guest.echo = True
     with pytest.raises(ValueError, match="echo"):
         guest("clear")
     assert sent == [b"c", b"l"]
+    log = (tmp_path / "steps.log").read_text()
+    assert "COM2 clear ERROR ValueError" in log and "ms" in log
     guest.reader = BytesIO(b"clear\nOK\n")
     assert guest("clear") == ""
 
@@ -50,7 +51,6 @@ def test_installed_reactos_recovers_late_echo_without_replaying_input(tmp_path, 
     conn = SimpleNamespace(sendall=sent.append, gettimeout=lambda: 15)
     config = {"target": "reactos", "com2_irq_retry_s": 0.008}
     guest = Desktop(proc, conn, BytesIO(b"clear\nOK\n"), tmp_path, installed=config)
-    guest.echo = True
 
     def ready(read, write, error, timeout):
         assert timeout == 0.008
@@ -103,16 +103,17 @@ def test_desktop_startup_only_accepts_keys_and_bounded_waits(monkeypatch):
 def test_ui_transport_rejects_invalid_frames(tmp_path):
     from io import BytesIO
     from vmtest.hv.ahk import Desktop
-    guest = Desktop(None, SimpleNamespace(sendall=lambda _: None),
-                    BytesIO(b"ERROR failed\nOK 5000000\nOK 5\nfoo"), tmp_path)
+    fetch = b"appcmd fetch " + r"C:\frame.bmp".encode().hex().encode() + b"\n"
+    replies = b"read\nERROR failed\n" + fetch + b"OK 5000000\n" + fetch + b"OK 5\nfoo"
+    guest = Desktop(None, SimpleNamespace(sendall=lambda _: None), BytesIO(replies), tmp_path)
     with pytest.raises(ValueError):
         guest("clear\nread")
     with pytest.raises(RuntimeError, match="failed"):
         guest("read")
     with pytest.raises(ValueError, match="size"):
-        guest.bitmap()
+        guest.read_bytes(r"C:\frame.bmp")
     with pytest.raises(EOFError):
-        guest.bitmap()
+        guest.read_bytes(r"C:\frame.bmp")
 
 
 def test_paint_port_rejects_wrong_images():
@@ -274,14 +275,72 @@ def test_baseline_changed(tmp_path):
     assert base.read_bytes() == b"external change"
 
 
-def test_saved_v2_adapter_uses_original_wire_command(tmp_path, monkeypatch):
+def test_guest_shell_preserves_status_and_restores_transport_timeout(tmp_path):
     from io import BytesIO
-    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from vmtest.applications import Application
     from vmtest.hv.ahk import Desktop
-    wire = bytearray()
-    guest = Desktop(None, SimpleNamespace(sendall=wire.extend), BytesIO(b"OK 1\n"), tmp_path)
-    guest.protocol = "READY vmtest-ui/2"
-    guest.byte_delay = 0
-    monkeypatch.setattr("vmtest.hv.ahk.time.sleep", lambda _: None)
-    assert guest("appcmd probe") == "1"
-    assert wire == b"legacy probe\n"
+
+    command = "echo test & exit 7"
+    request = f"appcmd shell {command.encode().hex()} 33\n".encode()
+    result = b"7 1\ntest\r\n".hex().encode()
+    replies = (b"appcmd probe\nOK 31\n" + request + b"OK " + result + b"\n" +
+               request + b"ERROR application shell (1460)\n")
+    conn = Mock()
+    conn.gettimeout.return_value = 15
+    app = Application(Desktop(None, conn, BytesIO(replies), tmp_path), {}, {})
+    assert app.shell(command, 3) == (7, "test\r\n", True)
+    with pytest.raises(TimeoutError):
+        app.shell(command, 3)
+    assert [c.args[0] for c in conn.settimeout.call_args_list] == [18, 15, 18, 15]
+    for bad in (0, True, 61, 1.5):
+        with pytest.raises(ValueError):
+            app.shell(command, bad)
+    log = (tmp_path / "steps.log").read_text()
+    assert "COM2 shell OK" in log and "COM2 shell ERROR TimeoutError" in log
+    assert command not in log and result.decode() not in log and command.encode().hex() not in log
+
+
+def test_guest_queries_and_file_operations():
+    from vmtest.applications import Application
+
+    requests = []
+    replies = iter(["1", "10", "", "Edit", "normal enabled active", "", "a.txt\nb\n",
+                    "Device\tDirectory\nC:\tSymbolicLink\n", "", ""])
+
+    def guest(command):
+        _, verb, *fields = command.split()
+        requests.append((verb, *("" if f == "-" else bytes.fromhex(f).decode() for f in fields)))
+        return next(replies).encode().hex() or "-"
+
+    app = Application(guest, {}, {})
+    assert app.system_info("mouse_speed") == "10"
+    app.set_system("mouse_speed", 12)
+    assert app.window_class() == "Edit"
+    assert app.window_state(35, "Edit") == {"active", "enabled", "normal"}
+    assert app.window_state(42) == set()
+    assert app.listdir("C:\\") == ["a.txt", "b"]
+    assert app.nt_list("\\") == {"Device": "Directory", "C:": "SymbolicLink"}
+    app.move(r"C:\a.txt", r"C:\b.txt")
+    app.remove(r"C:\b.txt")
+    assert requests == [
+        ("probe",), ("system", "mouse_speed"), ("system", "mouse_speed", "12"),
+        ("window", "0", "", "class", ""), ("window", "35", "Edit", "state", ""),
+        ("window", "42", "", "state", ""), ("listdir", "C:\\"), ("objects", "\\"),
+        ("move", r"C:\a.txt", r"C:\b.txt"), ("remove", r"C:\b.txt"),
+    ]
+
+
+def test_binary_read_keeps_the_next_reply_aligned(tmp_path):
+    from io import BytesIO
+    from vmtest.hv.ahk import Desktop
+
+    path = r"C:\sample.bin"
+    fetch = f"appcmd fetch {path.encode().hex()}\n".encode()
+    replies = fetch + b"OK 3\n\x00\n\xff" + fetch + b"OK 0\nread\nOK EMPTY\n"
+    guest = Desktop(None, SimpleNamespace(sendall=lambda _: None), BytesIO(replies), tmp_path)
+    assert guest.read_bytes(path) == b"\x00\n\xff"
+    assert guest.read_bytes(path) == b""
+    assert guest("read") == "EMPTY"
+    with pytest.raises(ValueError):
+        guest.screen("../invalid")

@@ -253,3 +253,72 @@ def test_live_labs_respect_profile_and_job_locks():
     job["suites"]["lab/unknown"] = True
     with pytest.raises(ValueError):
         control.validate_tests(job, "reactos", base)
+
+
+def test_queue_reorders_between_jobs(lab):
+    _, key, _, action = lab
+    a, _ = action("start", target="reactos", selection="all")
+    Path("status", key + ".txt").write_text("Testing")
+    b, _ = action("start", target="reactos", selection="all")
+    action("up", b.stem)
+    c, _ = action("start", target="reactos", selection="all")
+    jobs = push_worker.next_receipts(Path("queue"), Path("status/manual"))
+    assert next(jobs) == b
+    Path("status", b.stem + ".txt").write_text("Testing")
+    action("down", a.stem)
+    assert list(jobs) == [c, a]
+    action("cancel", c.stem)
+    for job in [key, c.stem, a.stem]:
+        with pytest.raises(ValueError):
+            action("up", job)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_confirmed_deletion_preserves_shared_data(tmp_path, lab, shared):
+    sha, key, index, _ = lab
+    results = tmp_path / "ci/results"
+    batch = results / "run-global-isolated-abcdefgh"
+    work = results / "isolated-abcdefgh"
+    source = results / "run-20261228-123456-abcdefgh"
+    snapshot = tmp_path / "snapshots/reactos/i386" / sha
+    for path in [work, batch, source, snapshot, tmp_path / "logs"]:
+        path.mkdir(parents=True)
+    (batch / (source.name + ".state")).touch()
+    (batch / "summary.html").touch()
+    (work / "stage.json").write_text(json.dumps(dict(reactos_commit=sha)))
+    (source / "summary.json").write_text(json.dumps(dict(run_id=source.name)))
+    data = dict(run_id=batch.name, sessions=[source.name], reactos_commit=sha if shared else None)
+    (batch / "summary.json").write_text(json.dumps(data))
+    if shared:
+        other = results / "run-global-isolated-xyz12345"
+        other.mkdir()
+        (other / "summary.json").write_text(json.dumps(dict(data, run_id=other.name, reactos_commits=[sha])))
+    log = Path("logs", key + ".log")
+    page = "progress" if shared else "summary"
+    log.write_text(f"Global {page}: /ci/results/{batch.name}/{page}.html\n")
+    status = Path("status", key + ".txt")
+    status.write_text("Finished")
+    version = next(control.completed(results, tmp_path / "queue"))["version"]
+
+    def remove(name, stamp):
+        command = dict(action="delete", run=name, version=stamp)
+        control.command(tmp_path, results, "sample/os", {}, index, command, admin.write)
+
+    with pytest.raises(ValueError):
+        remove("../" + batch.name, version)
+    with pytest.raises(ValueError):
+        remove(batch.name, "stale")
+    remove(batch.name, version)
+    index_file = results / "index.html"
+    index_file.write_bytes((push_worker.delete_runs.run_index._MARKER + batch.name).encode())
+    marker = Path("status/active")
+    marker.touch()
+    push_worker.delete_runs.process(tmp_path, "sample/os")
+    assert batch.exists()
+    marker.unlink()
+    push_worker.delete_runs.process(tmp_path, "sample/os")
+    assert not any(p.exists() for p in (batch, work, log, status, Path("queue", key + ".json")))
+    assert not list(Path("queue").glob("*.delete"))
+    assert batch.name not in index_file.read_text(encoding="utf8")
+    for p in [source, snapshot, Path("build/jobs", sha)]:
+        assert p.exists() == shared

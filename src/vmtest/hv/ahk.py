@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .rostests import boot_tests, check_debugger, Dispatch
+from ..drivers.capture import com2_step
 from ..rostests import boot_commit
 from ..live import write_case_debug
 
@@ -22,8 +23,7 @@ class Desktop:
         self.work = evidence / "guest"
         self.debug_offset = 0
         self.started = time.monotonic()
-        self.echo = False
-        self.protocol = "READY vmtest-ui/3"
+        self.protocol = "READY vmtest-ui/4"
         self.irq_retry = (installed or {}).get("com2_irq_retry_s")
         if self.irq_retry is not None and (
             installed.get("target") != "reactos" or type(self.irq_retry) not in (int, float)
@@ -52,31 +52,48 @@ class Desktop:
             raise EOFError("Missing or oversized COM2 reply")
         return data.decode("ascii").rstrip("\r\n")
 
-    def __call__(self, command):
+    def __call__(self, command, *, timeout=None):
         application_rpc = command.startswith("appcmd ")
-        if application_rpc and self.protocol == "READY vmtest-ui/2":
-            command = "legacy " + command[7:]
         if not command.isprintable() or len(command) > (8190 if application_rpc else 126):
             raise ValueError("Invalid UI command")
-        # Older adapters only support pacing the non-FIFO 8250 by time.
+        label = command.split(" ", 2)[1] if application_rpc else command.partition(" ")[0]
+        with com2_step(self.evidence, label, self.started):
+            reply = self._exchange(command, application_rpc, timeout)
+            if reply.partition(" ")[0] != "OK":
+                if label == "shell" and reply == "ERROR application shell (1460)":
+                    raise TimeoutError("Guest shell timed out")
+                error = RuntimeError(f"{label}: {reply}")
+                if match := re.fullmatch(r"ERROR application [a-z]+ \((\d{1,10})\)", reply):
+                    error.winerror = int(match[1])
+                raise error
+            result = reply.partition(" ")[2]
+            if application_rpc and label == "fetch":
+                size = int(result)
+                if not 0 <= size <= 4194304:
+                    raise ValueError("Invalid guest file size")
+                data = self.reader.read(size)
+                if len(data) != size:
+                    raise EOFError("Incomplete guest file")
+                return data
+            return result
+
+    def _exchange(self, command, application_rpc, timeout):
+        # Wait for each COM2 byte to be consumed before sending the next.
         for byte in command.encode("ascii") + b"\n":
             packet = bytes((byte,))
             self.connection.sendall(packet)
-            if self.echo:
-                if self.irq_retry is not None:
-                    self._wait_for_echo()
-                if self.reader.read(1) != packet:
-                    raise ValueError("Unexpected UI serial echo")
-            else:
-                time.sleep(self.byte_delay if application_rpc else 0.01)
-        reply = self.line(65536 if application_rpc else 512)
-        label = command.split(" ", 2)[1] if application_rpc else command
-        status = reply.split(" ", 1)[0] if application_rpc else reply
-        with (self.evidence / "steps.log").open("a", encoding="utf-8") as log:
-            log.write(f"{time.monotonic()-self.started:7.2f}s  {label}  {status}\n")
-        if reply.partition(" ")[0] != "OK":
-            raise RuntimeError(f"{label}: {reply}")
-        return reply.partition(" ")[2]
+            if self.irq_retry is not None:
+                self._wait_for_echo()
+            if self.reader.read(1) != packet:
+                raise ValueError("Unexpected UI serial echo")
+        if timeout is not None:
+            previous = self.connection.gettimeout()
+            self.connection.settimeout(previous + timeout)
+        try:
+            return self.line(65536 if application_rpc else 512)
+        finally:
+            if timeout is not None:
+                self.connection.settimeout(previous)
 
     def wait(self, command, expected, timeout=10):
         deadline = time.monotonic() + timeout
@@ -88,29 +105,12 @@ class Desktop:
                 raise TimeoutError(f"{command}: expected {expected}, got {actual}")
             time.sleep(0.2)
 
-    def foreground(self, app):
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            reply = self("window " + app)
-            if reply != "NONE":
-                x, y, w, h, active = map(int, reply.split())
-                if active and w > 0 and h > 0:
-                    time.sleep(0.4)
-                    return x, y, x+w, y+h
-                self("focus " + app)
-            time.sleep(0.2)
-        raise TimeoutError(f"{app} did not reach the foreground")
-
-    def bitmap(self):
-        size = int(self("bitmap"))
-        if not 0 < size <= 4194304:
-            raise ValueError("Invalid BMP size")
-        data = self.reader.read(size)
-        if len(data) != size:
-            raise EOFError("Incomplete Paint output")
-        return data
+    def read_bytes(self, path):
+        return self("appcmd fetch " + path.encode("utf8").hex())
 
     def screen(self, label):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", label):
+            raise ValueError("Invalid screenshot label")
         from PIL import Image
         path = self.work / (self.evidence.name + "-" + label + ".ppm")
         self.proc.stdin.write(f"screendump {path.name}\n".encode("ascii"))
@@ -159,7 +159,6 @@ def desktop(image, evidence, expected_sha256=None, *, installed=None, snapshot=F
             conn, _ = server.accept()
             with conn, conn.makefile("rb") as reader:
                 guest = Desktop(proc, conn, reader, evidence, installed=installed)
-                guest.byte_delay = settings["serial_byte_delay_s"]
                 conn.settimeout(settings["boot_timeout_s"])
                 if baseline is None:
                     if installed:
@@ -167,11 +166,9 @@ def desktop(image, evidence, expected_sha256=None, *, installed=None, snapshot=F
                     protocol = guest.line()
                 else:
                     marker = Path(baseline["directory"]) / "ui-protocol"
-                    protocol = marker.read_text(encoding="ascii").strip() if marker.is_file() else "READY vmtest-ui/2"
-                guest.protocol = protocol
-                guest.echo = protocol in ("READY vmtest-ui/2", "READY vmtest-ui/3")
-                if not guest.echo and protocol != "READY vmtest-ui/1":
-                    raise RuntimeError("Unexpected guest protocol")
+                    protocol = marker.read_text(encoding="ascii").strip() if marker.is_file() else ""
+                if protocol != guest.protocol:
+                    raise RuntimeError("Rebuild the desktop CD and snapshot with vmtest-ui/4")
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 conn.settimeout(settings["connect_timeout_s"])
                 if snapshot:

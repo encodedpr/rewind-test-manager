@@ -1,16 +1,31 @@
 """Render disjoint pytest sessions as one run without copying guest disks or evidence."""
+
 import argparse
-from datetime import datetime, timedelta
 import json
 import os
-from pathlib import Path
 import sys
+from datetime import datetime, timedelta
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vmtest.report import RunSummary, run_key, write_reports
 
-EVIDENCE = ("detail", "steps", "raw_stdout", "raw_stderr", "capture", "serial", "debug",
-            "list_stdout", "list_stderr", "list_capture", "stdout", "stderr", "artifacts", "combined")
+EVIDENCE = (
+    "detail",
+    "steps",
+    "raw_stdout",
+    "raw_stderr",
+    "capture",
+    "serial",
+    "debug",
+    "list_stdout",
+    "list_stderr",
+    "list_capture",
+    "stdout",
+    "stderr",
+    "artifacts",
+    "combined",
+)
 
 
 def collect(out, runs):
@@ -21,7 +36,7 @@ def collect(out, runs):
     for source in runs:
         run = source.resolve(strict=True)
 
-        def link(name):
+        def link(name, run=run):
             if Path(name).anchor:
                 raise ValueError(f"Expected relative evidence path: {name}")
             path = (run / name).resolve(strict=True)
@@ -35,7 +50,7 @@ def collect(out, runs):
         start = datetime.fromisoformat(data["started_utc"])
         starts.append(start)
         ends.append(start + timedelta(seconds=data["duration_s"]))
-        sessions[run.name] = dict(started_utc=data["started_utc"], duration_s=data["duration_s"])
+        sessions[run.name] = {"started_utc": data["started_utc"], "duration_s": data["duration_s"]}
         exit_code = max(exit_code, data["exit_code"])
         sources.append(link("summary.html"))
         errors.extend(link(name) for name in data["collection_errors"])
@@ -51,6 +66,7 @@ def collect(out, runs):
             row.update(source_run=run.name, source_id=row["id"], id=len(cases) + 1)
             cases[identity] = row
 
+    # Parallel workers overlap. Measure elapsed time across the entire run.
     duration = (max(ends) - min(starts)).total_seconds()
     summary = RunSummary.summarize(list(cases.values()), errors, min(starts), duration, exit_code)
     summary["sources"] = sources

@@ -399,3 +399,48 @@ def test_report_links_and_private_artifacts(viewer, tmp_path):
         assert viewer(path)[0] == 404
     (tmp_path / "run-one/workers.json").hardlink_to(tmp_path / "run-one/secret.json")
     assert viewer("/run-one/workers.json")[0] == 404
+
+
+def test_history_one_job_from_live_sessions_through_merge(viewer, tmp_path):
+    job, sha = "a" * 64, "1" * 40
+    folder = tmp_path / "run-global-isolated-abcdefgh"
+    folder.mkdir()
+    (folder / "progress.html").touch()
+    stage = tmp_path / "isolated-abcdefgh"
+    stage.mkdir()
+    (stage / "stage.json").write_text(json.dumps(dict(reactos_commit=sha)))
+    meta = dict(started_utc="2026-12-27T00:00:00Z", duration_s=12, status="passed", reactos_commits=[sha])
+    cases, sessions, parts = [], [], []
+    for i, (module, target) in enumerate([("wine", "reactos"), ("Apps", "reactos"), ("unit", "host")], 1):
+        name = f"run-worker-{i}"
+        entry = dict(target=target, worker="pytest", status="passed", start=1798329600, end=1798329601,
+                     node=f"test_{i}.py::test_a", labels=[module, "suite", "test_a", "unit"])
+        state = dict(job=job, done=True, total=1, guest_total=int(target != "host"), entries={"1": entry})
+        (folder / (name + ".state")).write_text(json.dumps(state))
+        row = dict(id=i, job_id=job, target=target, nodeid=entry["node"], outcome="passed", module=module,
+                   suite="suite", test="test_a", duration_s=1, html=f"case-{i:04}.html")
+        cases.append(row)
+        sessions.append(name)
+        path = tmp_path / name
+        path.mkdir()
+        (path / "summary.html").touch()
+        (path / "summary.json").write_text(json.dumps(dict(meta, cases=[row])))
+        page = f"part-{i:03}.html"
+        (folder / page).touch()
+        parts.append(dict(meta, target=target, case_ids=[i], page=page))
+
+    def single_row():
+        rows = json.loads(viewer("/api/runs")[1])
+        assert len(rows) == 1
+        run = rows[0]
+        assert run["job"] == job and run["revision"] == sha and run["folder"] == folder.name
+        assert sorted(c["module"] for c in run["cases"]) == ["Apps", "wine"]
+        return run
+
+    live = single_row()
+    assert live["page"] == "progress.html" and live["status"] == "running"
+    (folder / "summary.html").touch()
+    (folder / "summary.json").write_text(json.dumps(dict(meta, runs=parts, sessions=sessions, cases=cases)))
+    done = single_row()
+    assert done["page"] == "summary.html" and done["id"] == live["id"] and done["time"] == 12
+    assert [c["page"] for c in done["cases"]] == ["case-0001.html", "case-0002.html"]

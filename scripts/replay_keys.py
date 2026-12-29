@@ -1,11 +1,11 @@
 """Replay an input sequence on a powered-off disposable VM.
 
 Usage:
-    python scripts/drive.py <target> [--pristine] [--keep-running] \
+    python scripts/replay_keys.py <target> [--pristine] [--keep-running] \
         [--settle SECONDS] [--step "KEYS|label|wait"] ...
 
-KEYS are '+'-separated canonical key names (ENTER, DOWN, TAB, F6, a, ...);
-use an empty KEYS field to only wait and capture. Each run saves frames
+KEYS are '+'-separated canonical key names (ENTER, DOWN, TAB, F6, a, ...).
+Use an empty KEYS field to only wait and capture. Each run saves frames
 in a fresh results/drive-<target>-*/ folder.
 """
 
@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from _diagnostics import label, output_dir, seconds, validate_keys
+
 from vmtest.config import load_target
 from vmtest.hv.vbox import disposable_guest
 
@@ -27,7 +28,7 @@ def parse_step(value):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("target", type=label, help="disposable target name")
     ap.add_argument("--pristine", action="store_true", help="restore disk template before boot")
     ap.add_argument("--keep-running", action="store_true", help="leave VM powered on at end")

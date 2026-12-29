@@ -1,20 +1,43 @@
 """Assemble a private test CD without changing the stock ReactOS build."""
+
 import argparse
 import hashlib
 import json
 import mmap
-from datetime import datetime, timezone
 import os
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vmtest.config import native_settings
-from vmtest.rostests import NETWORK_CASES, NETWORK_EXE, SMOKE, build_arch, build_identity, catalog, media, pe_header, select_cases, visible_cases
+from vmtest.rostests import (
+    NETWORK_CASES,
+    NETWORK_EXE,
+    SMOKE,
+    build_arch,
+    build_identity,
+    catalog,
+    media,
+    pe_header,
+    select_cases,
+    visible_cases,
+)
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "guest" / "runner.c"
+TEST_GUEST = LAUNCHER.parents[1] / "tests" / "guest"
+# Native packaging mounts tests/rostests read-only. Desktop packaging sees the full tree.
+NETWORK_SOURCES = [
+    LAUNCHER.parents[1] / "tests/rostests/network" / name
+    for name in ("rewind_network.c", "core_udp.c", "core_connectex.c")
+]
+UI_SOURCES = [
+    LAUNCHER.with_name(f)
+    for f in ("ui.c", "clipboard.c", "windows.c", "applications.c", "system.c", "shell.c")
+]
+UI_LIBS = ["-lgdi32", "-lshell32", "-luser32", "-ladvapi32", "-lntdll"]
 
 
 def sha256(path):
@@ -44,6 +67,7 @@ def input_key(entries, files, recipe):
 
 
 def cached_image(record):
+    """Require both the manifest and the ISO to match before reusing cached media."""
     try:
         saved = json.loads(record.read_text(encoding="utf8"))
         image = Path(saved["image"])
@@ -102,26 +126,27 @@ def stamp_cd(iso, date):
     stamp = date.strftime("%Y%m%d00000000").encode("ascii") + b"\0"
     short = bytes([date.year - 1900, date.month, date.day, 0, 0, 0, 0])
     with iso.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as cd:
+
         def number(pos):
-            return int.from_bytes(cd[pos:pos + 4], "little")
+            return int.from_bytes(cd[pos : pos + 4], "little")
 
         pos = 16 * sector
         roots = []
-        while cd[pos + 1:pos + 6] == b"CD001":
+        while cd[pos + 1 : pos + 6] == b"CD001":
             kind = cd[pos]
             if kind in (1, 2):
                 for offset in (813, 830, 864):
-                    cd[pos + offset:pos + offset + 17] = stamp
+                    cd[pos + offset : pos + offset + 17] = stamp
                 roots.append((number(pos + 158), number(pos + 166)))
             pos += sector
             if kind == 255:
                 break
-        if not roots or cd[pos:pos + 4] != b"MKI ":
+        if not roots or cd[pos : pos + 4] != b"MKI ":
             raise ValueError("Unexpected mkisofs volume layout")
-        cd[pos + 4:pos + 29] = b" " * 25  # mkisofs command record creation time
+        cd[pos + 4 : pos + 29] = b" " * 25  # mkisofs command record creation time
         # mkisofs fingerprints the primary descriptor when it records inode hints.
-        if cd[pos + sector - 3:pos + sector] != bytes(3):
-            cd[pos + sector - 3:pos + sector] = sum(cd[16 * sector:17 * sector]).to_bytes(3, "big")
+        if cd[pos + sector - 3 : pos + sector] != bytes(3):
+            cd[pos + sector - 3 : pos + sector] = sum(cd[16 * sector : 17 * sector]).to_bytes(3, "big")
         seen = set()
         while roots:
             block, size = roots.pop()
@@ -140,13 +165,26 @@ def stamp_cd(iso, date):
                 if length < 34 or pos + length > end:
                     raise ValueError("Invalid CD entry")
                 if cd[pos + 25] & 2:
-                    cd[pos + 18:pos + 25] = short
+                    cd[pos + 18 : pos + 25] = short
                     roots.append((number(pos + 2), number(pos + 10)))
                 pos += length
 
 
-def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=None, media_dir=None,
-         reuse=False, reproducible=False, packages=None):
+def pack(
+    stock,
+    tests,
+    out,
+    *,
+    ahk=False,
+    cases=None,
+    all_visible=False,
+    apps=None,
+    media_dir=None,
+    reuse=False,
+    reproducible=False,
+    packages=None,
+):
+    """Build either a native runner CD or a desktop CD from matching ReactOS revisions."""
     settings = native_settings()
     arch = settings["arch"]
     if arch != build_arch(stock) or arch != build_arch(tests):
@@ -191,10 +229,14 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
                 raise ValueError(f"Native test conflicts with CD file: {exe}")
             paths[dest] = Path(drop["path"])
         if NETWORK_EXE in binaries:
-            if (arch != "i386" or registry["suites"][NETWORK_EXE] != NETWORK_CASES
-                    or "reactos/bin/" + NETWORK_EXE in occupied or NETWORK_EXE in registry["drops"]):
+            if (
+                arch != "i386"
+                or registry["suites"][NETWORK_EXE] != NETWORK_CASES
+                or "reactos/bin/" + NETWORK_EXE in occupied
+                or NETWORK_EXE in registry["drops"]
+            ):
                 raise ValueError("Unexpected Rewind probe catalog or conflicting executable")
-            probes = [LAUNCHER.with_name(n) for n in ("rewind_network.c", "core_udp.c", "core_connectex.c")]
+            probes = NETWORK_SOURCES
         for exe in sorted(binaries - {NETWORK_EXE}):
             native["reactos/bin/" + exe] = paths["reactos/bin/" + exe]
         if cases is not None:
@@ -209,13 +251,13 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         for path in native.values():
             if not path.is_file():
                 raise FileNotFoundError(f"Build modules/rostests/all first: {path}")
-    init, = [line for line in entries if line.startswith("reactos/system32/userinit.exe=")]
+    (init,) = [line for line in entries if line.startswith("reactos/system32/userinit.exe=")]
     entries.remove(init)
     boot = (stock / "boot/bootcd.Debug.lst").read_text().splitlines()
     for file in ("isoboot.bin", "freeldr.sys", "rosload.exe"):
-        entry, = [line for line in boot if line.startswith(f"loader/{file}=")]
+        (entry,) = [line for line in boot if line.startswith(f"loader/{file}=")]
         entries.append(entry)
-    sources = [LAUNCHER.with_name(f) for f in ("ui.c", "clipboard.c", "windows.c", "applications.c")] if ahk else [LAUNCHER]
+    sources = UI_SOURCES.copy() if ahk else [LAUNCHER]
     assets = desktop_assets(None if packages else apps, media_dir) if ahk else {}
     if packages:
         assets.update(verified_packages(apps, packages))
@@ -224,10 +266,18 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         inputs = {**native, **assets, "packer": Path(__file__), "mkisofs": mkisofs}
         inputs.update({p.name: p for p in sources + probes})
         if ahk:
-            inputs["title.c"] = LAUNCHER.with_name("title.c")
+            inputs["ui.h"] = LAUNCHER.with_name("ui.h")
+            inputs["title.c"] = TEST_GUEST / "title.c"
         recipe = [arch, compiler, os_id, tests_id, commit, settings["baud"], ahk, all_visible]
         if not ahk:
-            recipe.extend([settings["guest_timeout_s"], settings["slow_guest_timeout_s"], settings["slow_cases"], selected])
+            recipe.extend(
+                [
+                    settings["guest_timeout_s"],
+                    settings["slow_guest_timeout_s"],
+                    settings["slow_cases"],
+                    selected,
+                ]
+            )
         base_entries = entries.copy()
         cache_key = input_key(base_entries, inputs, recipe)
         record_path = out / (cache_key + ".json")
@@ -241,16 +291,33 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         header = "static const char *cases[] = {" + ", ".join(map(json.dumps, NETWORK_CASES)) + ", NULL};"
         (out / "network_cases.h").write_text(header, encoding="ascii")
         binary = out / NETWORK_EXE
-        subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", "-Wl,--no-insert-timestamp",
-                        "-I", out, "-o", binary, *probes, "-lws2_32"], check=True)
+        subprocess.run(
+            [
+                compiler,
+                "-Os",
+                "-static",
+                "-Wall",
+                "-Wextra",
+                "-Wl,--no-insert-timestamp",
+                "-I",
+                out,
+                "-o",
+                binary,
+                *probes,
+                "-lws2_32",
+            ],
+            check=True,
+        )
         native["reactos/bin/" + NETWORK_EXE] = binary
     runner = out / "runner.exe"
     if reproducible and (not (all_visible or ahk) or reuse):
         raise ValueError("Reproducible packaging requires a fresh native dispatch CD")
     if not ahk:
-        lines = [f"#define VMTEST_TIMEOUT_MS {settings['guest_timeout_s'] * 1000}UL",
-                 f"#define VMTEST_BAUD {settings['baud']}UL",
-                 "static struct { char exe[128], list[160], command[256]; DWORD timeout; } cases[] = {"]
+        lines = [
+            f"#define VMTEST_TIMEOUT_MS {settings['guest_timeout_s'] * 1000}UL",
+            f"#define VMTEST_BAUD {settings['baud']}UL",
+            "static struct { char exe[128], list[160], command[256]; DWORD timeout; } cases[] = {",
+        ]
         for case in selected:
             exe, name = case.split(":")
             flag = "--list-all" if exe == "kmtest.exe" else "--list"
@@ -260,11 +327,27 @@ def pack(stock, tests, out, *, ahk=False, cases=None, all_visible=False, apps=No
         if all_visible:
             lines.insert(0, "#define VMTEST_DISPATCH 1")
         (out / "cases.h").write_text("\n".join(lines + ["};", ""]), encoding="ascii")
-    subprocess.run([compiler, "-Os", "-static", "-Wall", "-Wextra", *(["-Wl,--no-insert-timestamp"] if reproducible else []), "-I", out, "-o", runner, *sources,
-                    *(["-lgdi32", "-lshell32", "-luser32", "-ladvapi32"] if ahk else [])], check=True)
+    subprocess.run(
+        [
+            compiler,
+            "-Os",
+            "-static",
+            "-Wall",
+            "-Wextra",
+            *(["-Wl,--no-insert-timestamp"] if reproducible else []),
+            "-I",
+            out,
+            "-o",
+            runner,
+            *sources,
+            *(UI_LIBS if ahk else []),
+        ],
+        check=True,
+    )
     if arch == "amd64" and pe_header(runner.read_bytes())[1] != arch:
         raise ValueError("Wrong launcher architecture")
-    (out / "freeldr.ini").write_text(fr"""[FREELOADER]
+    (out / "freeldr.ini").write_text(
+        rf"""[FREELOADER]
 DefaultOS=LiveImg_Debug
 TimeOut=0
 [Display]
@@ -274,28 +357,45 @@ LiveImg_Debug="ReactOS native tests"
 [LiveImg_Debug]
 BootType=Windows2003
 SystemPath=\reactos
-Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MININT
-""", encoding="ascii")
+Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings["baud"]} /SOS /FASTDETECT /MININT
+""",
+        encoding="ascii",
+    )
     tag = "ui.tag" if ahk else "vmtest.tag"
     (out / tag).write_text(tests_id, encoding="ascii")
-    files = {"reactos/system32/userinit.exe": runner, "/freeldr.ini": out / "freeldr.ini",
-             "reactos/bin/" + tag: out / tag}
+    files = {
+        "reactos/system32/userinit.exe": runner,
+        "/freeldr.ini": out / "freeldr.ini",
+        "reactos/bin/" + tag: out / tag,
+    }
     if reproducible:
-        date = datetime.strptime(os_id[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
+        date = datetime.strptime(os_id[:8], "%Y%m%d").replace(tzinfo=UTC)
         for path in [*files.values(), *([binary] if probes else [])]:
             os.utime(path, (date.timestamp(), date.timestamp()))
     files.update(native)
     if ahk:
         files["/ui.exe"] = runner
-        title_source = LAUNCHER.with_name("title.c")
-        sources.append(title_source)
+        title_source = TEST_GUEST / "title.c"
+        sources.extend([title_source, LAUNCHER.with_name("ui.h")])
         for suffix in ("", "Lite"):
             name = f"HelloWorldSpace{suffix}.exe"
             key = "Apps/" + name
             if key not in assets:
-                subprocess.run([compiler, "-Os", "-mwindows", "-Wall", "-Wextra",
-                                *(["-Wl,--no-insert-timestamp"] if reproducible else []),
-                                *(["-DLITE"] if suffix else []), "-o", out / name, title_source], check=True)
+                subprocess.run(
+                    [
+                        compiler,
+                        "-Os",
+                        "-mwindows",
+                        "-Wall",
+                        "-Wextra",
+                        *(["-Wl,--no-insert-timestamp"] if reproducible else []),
+                        *(["-DLITE"] if suffix else []),
+                        "-o",
+                        out / name,
+                        title_source,
+                    ],
+                    check=True,
+                )
                 assets[key] = out / name
                 if reproducible:
                     os.utime(assets[key], (date.timestamp(), date.timestamp()))
@@ -304,18 +404,42 @@ Options=/DEBUG /DEBUGPORT=COM1 /BAUDRATE={settings['baud']} /SOS /FASTDETECT /MI
     manifest = out / "live.lst"
     manifest.write_text("\n".join(entries) + "\n", encoding="utf-8")
     iso = out / ("ahk.iso" if ahk else "rostests.iso")
-    subprocess.run([mkisofs, "-quiet", "-o", iso, "-iso-level", "4",
-                    "-volid", "ReactOS", "-volset", "ReactOS", "-eltorito-platform", "x86",
-                    "-eltorito-boot", "loader/isoboot.bin", "-no-emul-boot", "-boot-load-size", "4",
-                    "-hide", "boot.catalog", "-duplicates-once", "-no-cache-inodes", "-graft-points",
-                    "-path-list", manifest], check=True)
+    subprocess.run(
+        [
+            mkisofs,
+            "-quiet",
+            "-o",
+            iso,
+            "-iso-level",
+            "4",
+            "-volid",
+            "ReactOS",
+            "-volset",
+            "ReactOS",
+            "-eltorito-platform",
+            "x86",
+            "-eltorito-boot",
+            "loader/isoboot.bin",
+            "-no-emul-boot",
+            "-boot-load-size",
+            "4",
+            "-hide",
+            "boot.catalog",
+            "-duplicates-once",
+            "-no-cache-inodes",
+            "-graft-points",
+            "-path-list",
+            manifest,
+        ],
+        check=True,
+    )
     if reproducible:
         stamp_cd(iso, date)
     hashes = {}
     for path in [*files.values(), *sources, *probes, iso, *([] if ahk else [out / "cases.h"])]:
         with path.open("rb") as f:
             hashes[path.name] = hashlib.file_digest(f, "sha256").hexdigest()
-    record = dict(arch=arch, reactos=os_id, tests=tests_id, reactos_commit=commit, sha256=hashes)
+    record = {"arch": arch, "reactos": os_id, "tests": tests_id, "reactos_commit": commit, "sha256": hashes}
     if ahk:
         record["assets"] = {}
         for key, path in assets.items():
@@ -346,8 +470,12 @@ if __name__ == "__main__":
     parser.add_argument("--apps", type=Path, help="Private directory of guest application packages")
     parser.add_argument("--packages", type=Path, help="Only include checksum-verified application installers")
     parser.add_argument("--media", type=Path, help="Private directory of guest test inputs")
-    parser.add_argument("--case", action="append", dest="cases", help="Select executable.exe:case (repeatable)")
-    parser.add_argument("--all-visible", action="store_true", help="Wait for pytest to select visible cases by ID")
+    parser.add_argument(
+        "--case", action="append", dest="cases", help="Select executable.exe:case (repeatable)"
+    )
+    parser.add_argument(
+        "--all-visible", action="store_true", help="Wait for pytest to select visible cases by ID"
+    )
     parser.add_argument("--reproducible", action="store_true", help="Use build dates for native retry media")
     parser.add_argument("--reuse", action="store_true", help="Use OUT as a verified image cache")
     parser.add_argument("stock", type=Path)
@@ -360,6 +488,16 @@ if __name__ == "__main__":
         parser.error("--apps and --media require --ahk")
     if args.ahk == bool(args.tests) or sum(map(bool, (args.ahk, args.cases, args.all_visible))) > 1:
         parser.error("use STOCK TESTS OUT for native tests or --ahk STOCK OUT for desktop tests")
-    pack(args.stock.resolve(), (args.tests or args.stock).resolve(), args.out.resolve(), ahk=args.ahk,
-         cases=args.cases, all_visible=args.all_visible, apps=args.apps, media_dir=args.media, reuse=args.reuse,
-         reproducible=args.reproducible, packages=args.packages)
+    pack(
+        args.stock.resolve(),
+        (args.tests or args.stock).resolve(),
+        args.out.resolve(),
+        ahk=args.ahk,
+        cases=args.cases,
+        all_visible=args.all_visible,
+        apps=args.apps,
+        media_dir=args.media,
+        reuse=args.reuse,
+        reproducible=args.reproducible,
+        packages=args.packages,
+    )

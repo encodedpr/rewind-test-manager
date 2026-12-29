@@ -208,11 +208,12 @@ def install(app, suite, package):
 
 def exercise(guest, key, label, suite, settings):
     app = Application(guest, suite, settings)
-    windows = app.rpc("env", "SystemRoot")
+    app.rpc("prepare")  # Installers need writable profile folders on the LiveCD.
+    windows = app.env("SystemRoot")
     defaults = dict(windows=windows, apps=ntpath.join(windows, "Apps"),
                     media=ntpath.join(windows, "Media"), desktop=r"C:\Desktop",
-                    programs=app.rpc("env", "ProgramFiles"), temp=app.rpc("env", "TEMP"),
-                    appdata=app.rpc("env", "APPDATA"))
+                    programs=app.env("ProgramFiles"), temp=app.env("TEMP"),
+                    appdata=app.env("APPDATA"))
     if installed_settings():
         # The adapter redirects APPDATA on the LiveCD. Installed shells and
         # applications using SHGetFolderPath still use the user's profile.

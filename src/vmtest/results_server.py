@@ -198,6 +198,10 @@ def _history_version(root):
     for folder in root.glob("run-*"):
         try:
             if re.fullmatch(_RUN, folder.name) and _local(folder, directory=True):
+                if (folder.name.startswith("run-global-isolated-") and not (folder / "summary.json").exists()
+                        and (folder / "progress.html").is_file() and not (folder / "progress.stopped").exists()):
+                    yield (folder.name, "live")
+                    continue
                 info = (folder / "summary.json").lstat()
                 yield (folder.name, folder.lstat().st_mtime_ns, info.st_ino, info.st_size,
                        info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)

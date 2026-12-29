@@ -5,6 +5,8 @@ import json
 import struct
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -12,6 +14,25 @@ from .observer import Observation, parse_observation
 
 _HEADER = struct.Struct("<4sIII")  # tag, host-assigned case, sequence, payload size
 _FINISH = struct.Struct("<IQQ")  # process exit code, stdout bytes, stderr bytes
+
+
+@contextmanager
+def com2_step(evidence, label, started=None):
+    """Record transport time, never request fields, replies or exception text."""
+    start = time.monotonic()
+    status = "OK"
+    try:
+        yield
+    except Exception as error:
+        status = f"ERROR {type(error).__name__}"
+        if isinstance(code := getattr(error, "winerror", None), int):
+            status += f" win32={code}"
+        raise
+    finally:
+        elapsed = (time.monotonic() - start) * 1000
+        offset = f"+{start - started:.3f}s " if started is not None else ""
+        with (evidence / "steps.log").open("a", encoding="utf-8") as log:
+            log.write(f"{offset}COM2 {label} {status}  {elapsed:.1f} ms\n")
 
 
 def _parts(stream, size):

@@ -30,7 +30,7 @@ LIMITS = {
     "retain_builds": ("Keep newest builds", 1, 999),
 }
 HARDWARE = ("cpus", "memory_mb", "scratch_mib")
-SYSTEMS = {"reactos": "ReactOS i386", "ros-amd64": "ReactOS AMD64", "w2k3": "Server 2003"}
+SYSTEMS = {"reactos": "ReactOS i386", "ros-amd64": "ReactOS AMD64", **job_control.WINDOWS}
 MAX_TARGETS = 8
 
 
@@ -55,15 +55,20 @@ def upgrade(cfg, arch):
         active = "ros-amd64" if arch == "amd64" else "reactos"
         cfg.update(build_jobs=0, fail_limit=12, retain_builds=5, notify="off", push_target=active,
                    targets={os_id: dict(os=os_id, enabled=os_id == active,
-                                        **({} if os_id == "w2k3" else hardware)) for os_id in SYSTEMS})
+                                        **({} if os_id in job_control.WINDOWS else hardware)) for os_id in SYSTEMS})
     if isinstance(cfg, dict) and isinstance(cfg.get("targets"), dict):
         for target in cfg["targets"].values():
             if isinstance(target, dict) and target.get("os") in tuple(SYSTEMS):
-                if target["os"] != "w2k3":
+                if target["os"] not in job_control.WINDOWS:
                     target.setdefault("snapshot_policy", "golden")
                 if "tests" not in target:
                     apps = target.pop("apps", True) if target["os"] == "reactos" else True
                     target["tests"] = job_control.default_tests(target["os"], apps)
+                elif target["os"] == "w2k3" and isinstance(target["tests"], dict):
+                    modules = target["tests"].get("modules")
+                    if isinstance(modules, dict):
+                        modules.setdefault("wine", False)
+                        modules.setdefault("api", False)
                 elif target["os"] == "reactos" and isinstance(target["tests"], dict):
                     modules = target["tests"].get("modules")
                     if isinstance(modules, dict):
@@ -107,19 +112,24 @@ def validate(cfg):
             raise ValueError("Use a lowercase profile ID of up to 24 characters.")
         if type(target.get("enabled")) is not bool or target.get("os") not in tuple(SYSTEMS):
             raise ValueError("Invalid target or enabled state.")
-        hardware = () if target["os"] == "w2k3" else HARDWARE
+        hardware = () if target["os"] in job_control.WINDOWS else HARDWARE
         if hardware and target.get("snapshot_policy") not in ("golden", "worker"):
             raise ValueError("Choose golden or per-worker snapshots.")
         options = {"os", "enabled", *hardware} | ({"snapshot_policy"} if hardware else set())
         options.add("tests")
         job_control.validate_tests(target.get("tests"), target["os"])
+        if not hardware and target["enabled"]:
+            tests = target["tests"]
+            if (target["os"] != "w2k3" or tests["modules"]["wine"] or tests["modules"]["api"]
+                    or any(on and name.endswith(".exe") for name, on in tests["suites"].items())):
+                raise ValueError("This Windows profile needs a compatible runner and verified media.")
         if set(target) != options:
             raise ValueError("Unexpected target options.")
         _bounds(target, hardware)
         if hardware and target["enabled"] and cfg["workers"] * target["memory_mb"] >= cfg["test_memory"] * 1024:
             raise ValueError(f"Increase test RAM for {name} to leave room for QEMU and the runner.")
     if not isinstance(active, str) or active and (active not in profiles or not profiles[active]["enabled"]
-                                                  or profiles[active]["os"] == "w2k3"):
+                                                  or profiles[active]["os"] in job_control.WINDOWS):
         raise ValueError("Choose an enabled ReactOS profile for pushes or pause the queue.")
     for key, pattern in (("mirror", MIRROR), ("workspace", WORKSPACE)):
         if not isinstance(cfg[key], str) or not re.fullmatch(pattern, cfg[key]):
@@ -225,6 +235,9 @@ def diagnostics(root, repository):
                 text += "Large log omitted. Inspect it on the server.\n"
         rows.append(dict(id=key, sha=record["sha"], stage=stage or "Queued", text=text,
                          build=bool(worker_view.build_log(root / "queue", repository, key))))
+    positions = {p.stem: i for i, p in enumerate(job_control.waiting(root / "queue", repository), 1)}
+    for job in jobs:
+        job["position"] = positions.get(job["id"])
     return rows, protected, jobs
 
 
@@ -239,6 +252,7 @@ def settings(root, repository, data, results=None):
     runtime = json.loads((status / "runtime.json").read_bytes())
     current = load(root, runtime["rostests"]["arch"])
     index = json.loads((status / "catalogs.json").read_bytes())
+    index["systems"] = {os_id: job_control.default_tests(os_id) for os_id in SYSTEMS}
     index["apps"] = {key: "exe" in row for key, row in job_control.app_catalog().items()}
     response = None
     if set(data) == {"password", "command"}:
@@ -252,6 +266,8 @@ def settings(root, repository, data, results=None):
             return 409, {"error": "Settings changed elsewhere. Lock and reopen to reload."}
         try:
             current = validate(data["settings"])
+            if any(t["enabled"] and t["os"] in job_control.WINDOWS for t in current["targets"].values()):
+                raise ValueError("Windows profiles are not provisioned on this server.")
         except ValueError as error:
             return 400, {"error": str(error)}
         if current["mirror"] not in runtime["mirrors"]:
@@ -276,6 +292,8 @@ def settings(root, repository, data, results=None):
                                    qemu="qemu-system-x86_64" if arch == "amd64" else "qemu-system-i386")
     return 200, dict(settings=current, runtime=runtime, repository=repository, deployment=digest,
                      active=active, logs=logs, jobs=jobs, catalogs=index, response=response,
+                     history=sorted(job_control.completed(results, root / "queue"),
+                                    key=lambda r: int(r["version"]), reverse=True),
                      cleanup=dict(total=len(builds), candidates=[] if active else candidates))
 
 
@@ -295,9 +313,14 @@ def page():
 <p id="queueInfo" class="quiet"></p>
 <div class="grid"><label>Action<select id="action"><option value="start">Start job</option>
 <option value="retry">Retry job</option><option value="failed">Rerun failed tests</option>
-<option value="cancel">Cancel job</option><option value="refresh">Refresh jobs</option></select></label>
+<option value="cancel">Stop job</option>
+<option value="up">Move up</option><option value="down">Move down</option>
+<option value="delete">Delete past run</option><option value="refresh">Refresh jobs</option></select></label>
 <label id="profileLabel">Saved target<select id="jobTarget"></select></label></div>
 <label id="commitLabel">Commit from a received push<select id="commit"></select></label>
+<div id="removeRun" hidden>
+<label>Completed run<select id="pastRun"></select></label>
+<p><a id="reviewRun">Review report</a> <span id="removeNote"></span></p></div>
 <div id="past" hidden><label>Job<select id="parentJob"></select></label>
 <p><a id="jobDetails">Job details</a> <span id="jobNote"></span></p></div>
 <div id="selection">
@@ -322,14 +345,14 @@ def page():
 <label>Automatic builds<select name="push_target" id="automatic"></select></label>
 <p class="quiet">One ReactOS profile handles incoming pushes. Pausing keeps jobs queued.
 Golden snapshots reuse one clean boot across workers and retries for the same build and VM settings.
-Per-worker snapshots boot each VM independently. New suites inherit their module setting. Disabled suites stay locked for jobs until you edit this target. Server 2003 uses its installed snapshot and runs manually.</p>
+Per-worker snapshots boot each VM independently. New suites inherit their module setting. Disabled suites stay locked for jobs until you edit this target. Windows profiles can save Wine, API and installed application selections. They require a provisioned guest before use.</p>
 <div id="profiles"></div>
 <template id="row"><div class="row">
 <label>Profile ID<input name="id" required maxlength="24" pattern="[a-z][a-z0-9_\\-]{{0,23}}"></label>
 <label>Operating system<select name="os">{systems}</select></label>
 {fields(HARDWARE)}
 <label>Snapshot<select name="snapshot_policy"><option value="golden">Golden</option><option value="worker">Per worker</option></select></label>
-<span class="quiet snapshot" hidden>Uses the installed snapshot settings</span>
+<span class="quiet snapshot" hidden>Not provisioned · selection only</span>
 <label class="check"><input type="checkbox" name="enabled">Enabled</label>
 <button type="button">Remove</button>
 <details class="modules"><summary>Test modules and suites</summary><div class="rules"></div></details></div></template>
@@ -417,13 +440,14 @@ let previous=null;
 $('lock').onclick=()=>location.replace('/admin/');
 window.addEventListener('pagehide',()=>{form.reset();$('manage').reset();$('jobs').hidden=$('options').hidden=true;$('json').textContent='';$('log').textContent='';});
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload();});
+const windows=os=>!Object.hasOwn(index.systems[os].modules,'kernel');
 const labels={wine:'Wine tests',api:'API tests',kernel:'Kernel tests',other:'Other native tests',lab:'Live regressions',apps:'Applications'};
 const groupOf=name=>name.startsWith('lab/')?'lab':name==='kmtest.exe'?'kernel':name.endsWith('_winetest.exe')?'wine':
   name.endsWith('_apitest.exe')?'api':name.endsWith('.exe')?'other':'apps';
 const on=(rules,name)=>rules.suites[name]??rules.modules[groupOf(name)]??false;
 function modules(box,os,defaults,limit=null,native=null){
-  const keys=Object.keys(labels).filter(k=>k==='lab'?os==='reactos':k==='apps'?os!=='ros-amd64':os!=='w2k3');
-  const rules=structuredClone(defaults||{modules:Object.fromEntries(keys.map(k=>[k,true])),suites:{}});
+  const rules=structuredClone(defaults||index.systems[os]);
+  const keys=Object.keys(rules.modules);
   box.replaceChildren();
   box.rules=rules;
   const arch=os==='ros-amd64'?'amd64':'i386';
@@ -431,7 +455,7 @@ function modules(box,os,defaults,limit=null,native=null){
     .flatMap(([,hash])=>index.lists[hash].map(n=>n.split(':')[0])));
   if(os==='reactos')for(const n of ['kernel','links','native','performance','platform','services'])names.add('lab/'+n);
   if(!limit)Object.keys(rules.suites).forEach(n=>names.add(n));
-  for(const [name,installed] of Object.entries(index.apps))if(installed||os!=='w2k3')names.add(name);
+  for(const [name,installed] of Object.entries(index.apps))if(installed||!windows(os))names.add(name);
   const bar=document.createElement('div'), search=document.createElement('input');
   bar.className='actions';search.type='search';search.placeholder='Find a suite';search.setAttribute('aria-label','Find a suite');
   const groups=[];
@@ -496,7 +520,9 @@ function modules(box,os,defaults,limit=null,native=null){
 function choices(selected=automatic.value){
   const list=[new Option('Pause queue','')];
   for(const row of rows()){
-    const name=field(row,'id').value, os=field(row,'os'), manual=os.value==='w2k3';
+    const name=field(row,'id').value, os=field(row,'os'), manual=windows(os.value);
+    field(row,'enabled').disabled=manual;
+    if(manual)field(row,'enabled').checked=false;
     for(const key of [...hardware,'snapshot_policy']){
       const input=field(row,key);
       input.disabled=manual;
@@ -544,7 +570,7 @@ function readSettings(){
   for(const row of rows()){
     const name=field(row,'id').value, t={os:field(row,'os').value,enabled:field(row,'enabled').checked};
     if(Object.hasOwn(settings.targets,name))throw Error('Use a unique profile ID.');
-    if(t.os!=='w2k3'){
+    if(!windows(t.os)){
       t.snapshot_policy=field(row,'snapshot_policy').value;
       for(const key of hardware)t[key]=field(row,key).valueAsNumber;
     }
@@ -577,7 +603,7 @@ async function request(data){
   return result;
 }
 const action=$('action'),commit=$('commit'),target=$('jobTarget'),parentJob=$('parentJob'),scope=$('scope');
-let digest, tests=[], records=[], index, profiles;
+let digest, tests=[], records=[], historyRows=[], index, profiles;
 function filterTests(){
   const term=$('filter').value.toLowerCase().trim();
   let matches=0,selected=0;
@@ -643,26 +669,42 @@ commit.onchange=target.onchange=scope.onchange=catalog;
 function showAction(){
   const mode=action.value,start=mode==='start',cancel=mode==='cancel',refresh=mode==='refresh';
   $('commitLabel').hidden=$('profileLabel').hidden=$('selection').hidden=!start;
-  $('past').hidden=start||refresh;
-  const prior=records.filter(j=>cancel?!j.done&&!j.legacy&&j.stage!=='Cancelling':j.done);
-  parentJob.replaceChildren(...prior.map(j=>new Option(j.sha.slice(0,12)+' · '+j.branch+' · '+j.stage+
+  const move=mode==='up'||mode==='down',del=mode==='delete';
+  $('past').hidden=start||refresh||del;
+  $('removeRun').hidden=!del;
+  const pending=records.filter(j=>j.position).sort((a,b)=>a.position-b.position);
+  const prior=move?pending:records.filter(j=>cancel?!j.done&&!j.legacy&&j.stage!=='Cancelling':j.done);
+  const past=$('pastRun');
+  past.replaceChildren(...historyRows.map(r=>new Option(r.date+' · '+r.sha.slice(0,12)+' · '+r.run.slice(-8)+(r.pending?' · Deletion queued':''),r.run)));
+  past.onchange=()=>{
+    const row=historyRows[past.selectedIndex];
+    $('reviewRun').hidden=!row;
+    if(row)$('reviewRun').href='/'+row.run+'/summary.html';
+    $('removeNote').textContent=!row?'No completed runs.':row.pending?'Deletion queued.':
+      'Permanently deletes this report and its exclusive evidence, job records, logs, build and snapshots.';
+    if(del)$('apply').disabled=!row||row.pending;
+  };
+  parentJob.replaceChildren(...prior.map(j=>new Option((j.position?'#'+j.position+' · ':'')+j.sha.slice(0,12)+' · '+j.branch+' · '+j.stage+
     ' · '+(j.profile||'reactos')+' · '+(j.selected||'Full')+' · '+j.id.slice(0,8),j.id)));
   parentJob.onchange=()=>{
     const j=prior[parentJob.selectedIndex];
     $('jobDetails').hidden=!j;
     if(j)$('jobDetails').href='/workers/'+j.id;
-    $('jobNote').textContent=!j?'No eligible jobs.':cancel?'Stops only this job and releases its temporary media.':
+    if(move)$('apply').disabled=!j||(mode==='up'?j.position===1:j.position===pending.length);
+    $('jobNote').textContent=!j?'No eligible jobs.':move?'Only waiting jobs can move. The current job keeps running.':cancel?'Stops only this job and releases its temporary media.':
       mode==='retry'?'Repeat the original commit, target and test selection.':'Run failed native and Python App cases from this job.';
   };
-  parentJob.onchange();
-  $('apply').className=cancel?'cancel':'';
+  if(mode==='up'&&pending.length>1)parentJob.selectedIndex=1;
+  $('apply').className=cancel||del?'cancel':'';
   $('apply').textContent=action.selectedOptions[0].text;
   $('apply').disabled=!refresh && (start?!target.value||!commit.value:!prior.length);
+  parentJob.onchange();past.onchange();
 }
 action.onchange=()=>{$('jobStatus').textContent='';showAction();};
-function showJobs({settings,jobs,catalogs}){
+function showJobs({settings,jobs,catalogs,history=[]}){
+  historyRows=history;
   records=jobs;index=catalogs;profiles=settings.targets;
-  const enabled=Object.keys(profiles).filter(k=>profiles[k].enabled && profiles[k].os!=='w2k3');
+  const enabled=Object.keys(profiles).filter(k=>profiles[k].enabled && !windows(profiles[k].os));
   target.replaceChildren(...enabled.map(k=>new Option(k+' · ReactOS '+(profiles[k].os==='ros-amd64'?'AMD64':'i386'),k)));
   if(settings.push_target)target.value=settings.push_target;
   commit.replaceChildren(...jobs.filter(j=>j.push).map(j=>new Option(j.sha.slice(0,12)+' · '+j.branch+' · '+j.received.slice(0,16).replace('T',' '),j.id)));
@@ -684,12 +726,16 @@ $('manage').onsubmit=async e=>{
         selection={digest,mask};
       }
       data.command={action:'start',job:commit.value,target:target.value,selection};
+    }else if(action.value==='delete'){
+      const row=historyRows[$('pastRun').selectedIndex];
+      if(!row||row.pending||!confirm('Permanently delete '+row.run+' at '+row.sha.slice(0,12)+' and all exclusive data?'))return;
+      data.command={action:'delete',run:row.run,version:row.version};
     }else if(action.value!=='refresh')data.command={action:action.value,job:parentJob.value};
     $('apply').disabled=true;label.textContent='Checking job…';
     const result=await request(data);
     showJobs(result);showLogs(result.logs);
     label.className='pass';label.textContent=result.response?.message||'Jobs refreshed.';
-    if(result.response){
+    if(result.response?.id){
       const link=document.createElement('a');link.href='/workers/'+result.response.id;link.textContent='Open job';
       label.append(' ',link);
     }

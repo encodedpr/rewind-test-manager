@@ -1,11 +1,11 @@
-"""Interactive helper: send keys to the running VM, capture a named frame.
+"""Send keys to a running disposable VM and capture a named frame.
 
 Usage:
-    python scripts/poke.py <keys...> <frame_name> [--wait SECONDS]
+    python scripts/send_keys.py <keys...> <frame_name> [--wait SECONDS]
 
 Examples:
-    python scripts/poke.py ENTER 05_welcome_next --wait 3
-    python scripts/poke.py DOWN DOWN ENTER 06_partition --wait 4
+    python scripts/send_keys.py ENTER 05_welcome_next --wait 3
+    python scripts/send_keys.py DOWN DOWN ENTER 06_partition --wait 4
 
 Set VMTEST_DISPOSABLE to select the running guest. Keys use canonical names
 (ENTER, DOWN, TAB, a, F5...). Each run prints the fresh frame path.
@@ -20,12 +20,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from _diagnostics import label, output_dir, seconds, validate_keys
+
 from vmtest.config import load_target
 from vmtest.hv.vbox import disposable_guest
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("keys", nargs="*", help="keys to send")
     ap.add_argument("frame", type=label, help="frame name")
     ap.add_argument("--wait", type=seconds, default=2.0)

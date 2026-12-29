@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from .drivers.capture import capture_case
+from .drivers.capture import capture_case, com2_step
 from .history import compare_runs, has_results
 from .html_report import _markdown, summary_fields
 from .rostests import boot_commit
@@ -139,7 +139,8 @@ class RunSummary:
             folder = self.evidence_dir(item) / "native"
             timed_out = debugger_stop = False
             try:
-                capture_case(stream, case_id, folder)
+                with com2_step(folder.parent, "native"):
+                    capture_case(stream, case_id, folder)
             except (EOFError, OSError, ValueError) as exc:
                 if not (folder / "capture.json").is_file() or isinstance(exc, FileExistsError):
                     raise

@@ -352,6 +352,7 @@ def test_skip_still_requires_listing_and_debug_boundary(tmp_path, monkeypatch, l
     guest = (stream, "digest", tmp_path, {"tiny.exe:demo": 2})
     with pytest.raises((pytest.skip.Exception, AssertionError)) as caught:
         test_rostests.run_case(guest, no_checks, tmp_path, "tiny.exe", "demo")
+    assert "COM2 list OK" in (tmp_path / "steps.log").read_text()
     assert isinstance(caught.value, pytest.skip.Exception) == (listed and ended)
 
 

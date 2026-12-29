@@ -421,3 +421,13 @@ def test_blocked():
     assert data["cases"][0]["metrics"] == {"ticks":5}
     assert data["cases"][1]["outcome"] == "skipped"
     assert "Historical replay" not in report.with_suffix(".html").read_text(encoding="utf8")
+
+
+def test_native_probe_sources_are_visible_inside_builder():
+    root = stage.LAUNCHER.parents[1]
+    mounts = (root / "deploy/build/build.sh").read_text()
+    shipped = (root / "deploy/source-files.txt").read_text().splitlines()
+    assert "$root/ci/tests/rostests:/ci/tests/rostests:ro" in mounts
+    for path in stage.NETWORK_SOURCES:
+        assert path.is_relative_to(root / "tests/rostests")
+        assert path.is_file() and path.relative_to(root).as_posix() in shipped
