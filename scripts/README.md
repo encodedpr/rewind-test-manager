@@ -12,6 +12,7 @@ Run from the repository root with Python 3.11 or later. Use `python -B scripts/r
 | `prepare_desktop.py` | Boot a desktop image and verify that a snapshot restore discards a marker file. |
 | `delete_runs.py` | Validate confirmed run deletions and remove unshared data in the worker. |
 | `download_apps.py` | Populate the private installer folder from the configured package list. |
+| `index_test_sources.py` | Map published test source hashes to GitHub revisions and function lines. |
 | `merge_runs.py` | Combine disjoint result folders and link their original evidence. |
 
 ## VirtualBox diagnostics

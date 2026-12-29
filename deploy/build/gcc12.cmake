@@ -10,5 +10,14 @@ function(gcc12_options)
             TARGET_DIRECTORY atl_apitest APPEND PROPERTY COMPILE_OPTIONS
             -Wno-error=stringop-overflow)
     endif()
+    # Keep GCC 12 warnings visible in the optional ROSAPPS utilities.
+    if(TARGET touch AND TARGET green AND TARGET regexpl)
+        set_property(SOURCE modules/rosapps/applications/cmdutils/touch/touch.c
+            TARGET_DIRECTORY touch APPEND PROPERTY COMPILE_OPTIONS -Wno-error=misleading-indentation)
+        set_property(SOURCE modules/rosapps/drivers/green/pnp.c
+            TARGET_DIRECTORY green APPEND PROPERTY COMPILE_OPTIONS -Wno-error=misleading-indentation)
+        set_property(SOURCE modules/rosapps/applications/sysutils/regexpl/ShellCommandSACL.cpp
+            TARGET_DIRECTORY regexpl APPEND PROPERTY COMPILE_OPTIONS -Wno-error=mismatched-new-delete)
+    endif()
 endfunction()
 cmake_language(DEFER CALL gcc12_options)

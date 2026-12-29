@@ -15,6 +15,7 @@ def case(command, commit=COMMIT):
 
 @pytest.fixture
 def checkout(monkeypatch):
+    monkeypatch.delenv("VMTEST_BATCH", raising=False)
     def git(args, **kwargs):
         if "config" in args:
             return b"https://github.com/example/reactos.git\n"
@@ -26,6 +27,13 @@ def checkout(monkeypatch):
         if COMMIT not in args:
             raise subprocess.CalledProcessError(128, args)
         return "".join(f"{COMMIT}:modules/rostests/{s}\n" for s in (
+            "apitests/sdk/CMakeLists.txt:11:add_executable(delayimp_${testname}_apitest delayimp.cpp)",
+            "apitests/sdk/delayimp.cpp:414:START_TEST(delayimp_globalhook)",
+            "apitests/ntdll/CMakeLists.txt:198:add_executable(ntdll_apitest testlist.c)",
+            "apitests/ntdll/CMakeLists.txt:201:target_link_libraries(ntdll_apitest rtl_test_lib)",
+            "apitests/rtl/CMakeLists.txt:19:add_library(rtl_test_lib",
+            "apitests/rtl/i386/RtlUnwind.c:21:START_TEST(RtlUnwind)",
+            "kmtests/rtl/RtlAvlTree.c:3:#define Test_RtlSplayTree Test_RtlAvlTree",
             "winetests/k/CMakeLists.txt:1:add_executable(k_winetest x.c)",
             "winetests/k/x.c:10:START_TEST(version)",
             "winetests/k/x.c:15:START_TEST(dup)",
@@ -60,6 +68,13 @@ def test_pinned_function_per_target(checkout):
     assert rows[1]["test_source"]["line"] == 12
     assert rows[2]["test_source"]["line"] == 11
     assert rows[3]["test_source"]["function"] == "START_TEST(RtlMemory)"
+
+
+def test_generated_targets_linked_library_and_macro_alias(checkout):
+    rows = [case(cmd) for cmd in ("delayimp_globalhook_apitest.exe delayimp_globalhook",
+                                  "ntdll_apitest.exe RtlUnwind", "kmtest.exe RtlAvlTree")]
+    annotate_sources(rows)
+    assert [row["test_source"]["line"] for row in rows] == [414, 21, 3]
 
 
 def test_no_guess_on_ambiguity_or_missing_revision(checkout):
@@ -113,6 +128,39 @@ def test_first_failure_requires_matching_committed_line_and_local_log(checkout, 
     assert rows[0]["failure_source"]["line"] == 2
     assert rows[0]["failure_source"]["url"].endswith("/k/x.c#L2")
     assert not any("failure_source" in row for row in rows[1:])
+
+
+def test_frozen_runner_links_only_matching_guest_cases(monkeypatch, tmp_path):
+    import json
+    from vmtest import source_links
+
+    monkeypatch.setattr(source_links, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("VMTEST_REACTOS_SOURCE", raising=False)
+    monkeypatch.setenv("VMTEST_BATCH", "run-global-test")
+    source = {"commit": COMMIT}
+    (tmp_path / "test-sources.json").write_text(json.dumps({"test_case": source}))
+    rows = [dict(nodeid="test_case[x]", reactos_commit=COMMIT),
+            dict(nodeid="test_case", reactos_commit="b" * 40),
+            dict(nodeid="test_case", target="host"), {}]
+    annotate_sources(rows)
+    assert [row.get("test_source") for row in rows] == [source, None, None, None]
+
+
+def test_suite_links_match_published_bytes_and_revision():
+    from vmtest.source_links import public_entries
+    from vmtest.html_report import _source_link
+    path = "test_router.py"
+    digest = "e" * 64
+    published = {"tests/" + path + ":" + digest: dict(repo="reactos-rewind-tests", path=path,
+                 commit=COMMIT, lines={"test_interfaces": 75})}
+    manifest = digest + "  tests/" + path
+    links = public_entries(manifest, published)
+    source = links["tests/test_router.py::test_interfaces"]
+    row = dict(test_source=source, reactos_commit="b"*40)
+    assert f"/reactos-rewind-tests/blob/{COMMIT}/test_router.py#L75" in _source_link(row, "test_source", "test")
+    assert not public_entries(manifest.replace(digest, "c"*64), published)
+    source["revision"] = "b"*40
+    assert not _source_link(row, "test_source", "test")
 
 
 def test_local_history_commit_titles(monkeypatch, tmp_path):

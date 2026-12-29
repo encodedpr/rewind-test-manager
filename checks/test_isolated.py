@@ -71,7 +71,7 @@ def test_subset_checks_packed_cases_and_omits_host(image, harness, monkeypatch):
     selection = image.with_name("nodes.json")
     calls = []
     monkeypatch.setattr(job, "pytest_run", lambda work, kind, chosen, **kw: calls.append((kind, chosen)))
-    monkeypatch.setattr(job, "finish", lambda output, runs: 0)
+    monkeypatch.setattr(job, "finish", lambda output, runs, **kw: 0)
     monkeypatch.setattr(job, "global_progress", lambda work: nullcontext(work))
     for chosen in [[], ["--version"], ["tests/test_rostests.py::Test_sample::test_disabled"], nodes*2]:
         selection.write_text(json.dumps(chosen))
@@ -101,7 +101,11 @@ def test_preflight_blocks_inherited_guests(image, harness, monkeypatch):
     assert data["native_cases"] == 2 and data["coverage"] == "incomplete"
 
 
-def test_merge_keeps_native_inputs_out_of_host_run(image, harness, monkeypatch):
+@pytest.mark.parametrize("arch", ["i386", "amd64"])
+def test_merge_keeps_native_inputs_out_of_host_run(image, harness, monkeypatch, arch):
+    for file in ("catalog.json", "build.json"):
+        path = image.with_name(file)
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), arch=arch)))
     import run_all
     monkeypatch.setattr(run_all, "REPO_ROOT", harness)
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
@@ -131,6 +135,9 @@ def test_no_private_inputs():
     data = json.loads(report.read_text())
     assert data["totals"] == {"passed": 2, "skipped": 1}
     assert len(data["sources"]) == 2
+    assert ("blocked_modules" in data) == (arch == "amd64")
+    html = (report.parent / "summary.html").read_text(encoding="utf8")
+    assert ("Blocked · Applications" in html) == (arch == "amd64")
     page = (report.parent / "progress.html").read_text(encoding="utf8")
     assert "3 / 3 finished" in page and "Global summary" in page
     assert "test_native_env" in page and "test_no_private_inputs" in page
@@ -146,6 +153,8 @@ def test_amd64_preflight_and_cross_arch_rejection(image, harness):
     cfg = job.native_settings()
     assert cfg["arch"] == "amd64" and cfg["cpu"] == "qemu64" and cfg["qemu"].endswith("qemu-system-x86_64")
     assert cfg["max_parallel"] == 3
+    record, = (harness / "results").glob("isolated-*/stage.json")
+    assert set(json.loads(record.read_text())["blocked_modules"]) == {"Applications", "Live regressions", "kmtests"}
     with pytest.raises(ValueError, match="arch"):
         job.verify(image, dict(cfg, arch="i386"))
 
@@ -176,7 +185,7 @@ def test_app_phase_uses_desktop_once_and_preserves_native_and_host(image, harnes
     called = []
     monkeypatch.setattr(job, "global_progress", lambda work:nullcontext(work))
     monkeypatch.setattr(job, "pytest_run", lambda work, kind, nodes, **kw:called.append((kind,nodes)))
-    monkeypatch.setattr(job, "finish", lambda output, runs:0)
+    monkeypatch.setattr(job, "finish", lambda output, runs, **kw:0)
     monkeypatch.setattr(job, "run_apps", lambda *a:called.append(("apps",a)) or [], raising=False)
     assert job.main([str(image), "--apps-iso", str(cd)]) == 0
     assert [name for name,_ in called] == ["native","apps","host"]
@@ -192,7 +201,7 @@ def test_policy_applied_to_fresh_build_before_pytest(image, harness, monkeypatch
     modules = dict(wine=True, api=False, kernel=False, other=False, apps=False)
     calls = []
     monkeypatch.setattr(job, "pytest_run", lambda work, kind, chosen, **kw: calls.append((kind, chosen)))
-    monkeypatch.setattr(job, "finish", lambda output, runs: 0)
+    monkeypatch.setattr(job, "finish", lambda output, runs, **kw: 0)
     monkeypatch.setattr(job, "global_progress", lambda work: nullcontext(work))
     path.write_text(json.dumps(dict(modules=modules, suites={})))
     with pytest.raises(ValueError, match="No matching"):
@@ -207,7 +216,7 @@ def test_full_job_includes_fresh_lab_once(image, harness, monkeypatch):
     from contextlib import nullcontext
     calls = []
     monkeypatch.setattr(job, "pytest_run", lambda work, kind, chosen, **kw: calls.append((kind, kw)))
-    monkeypatch.setattr(job, "finish", lambda output, runs: 0)
+    monkeypatch.setattr(job, "finish", lambda output, runs, **kw: 0)
     monkeypatch.setattr(job, "global_progress", lambda work: nullcontext(work))
     monkeypatch.setattr(job, "lab_plan", lambda suites: [(1, ["vmtests/test_kernel.py::test_dispatcher"])])
     monkeypatch.setenv("VMTEST_LAB_BUILD", "/build/output")

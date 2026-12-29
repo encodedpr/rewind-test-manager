@@ -1,4 +1,4 @@
 *
 !src/vmtest/*.py
 
-!src/vmtest/applications/catalog.json
+!tests/plugins/applications/catalog.json

@@ -7,11 +7,8 @@ results/*
 
 # VM media, snapshots, disk templates and boot images
 /disks/
-/tests/rostests/*
-!/tests/rostests/README.md
-!/tests/rostests/network/
-/tests/rostests/network/*
-!/tests/rostests/network/*.c
+/public-tests.json
+/test-sources.json
 *.iso
 *.wim
 *.esd

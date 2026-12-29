@@ -333,7 +333,7 @@ def test_offline_app_requirements_respect_overrides_and_hide_inputs(tmp_path, mo
 def test_package_manifest_covers_all_external_guest_inputs(tmp_path):
     from pathlib import Path
     from vmtest import applications
-    manifest = Path(__file__).resolve().parents[1] / "packages.txt"
+    manifest = Path(__file__).resolve().parents[1] / "tests/packages.txt"
     names = [line.split(" | ")[1] for line in manifest.read_text(encoding="utf8").splitlines()
              if line and not line.startswith("#")]
     assert sorted(names) == applications.requirements(tmp_path, tmp_path, {})["missing_packages"]

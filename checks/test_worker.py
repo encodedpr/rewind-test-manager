@@ -175,7 +175,7 @@ def test_worker_pins_settings_through_pack_and_run(tmp_path, monkeypatch, manage
     assert any(str(arg).startswith("VMTEST_LAB_BUILD=") for arg in args) == (not managed)
     assert args[args.index("--test-policy")+1] == "/test-policy.json"
     pinned = json.loads(Path("status", "a"*64 + ".profile.json").read_bytes())
-    assert pinned["tests"]["modules"].get("apps", False) == (not managed)
+    assert pinned["tests"]["modules"]["apps"] and pinned["tests"]["modules"]["lab"]
     if not managed:
         pack = calls[-2][0]
         assert "--ahk" in pack and "--reproducible" in pack and "--network=none" in pack

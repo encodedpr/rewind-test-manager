@@ -13,7 +13,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from pack_rostests import sha256
-from run_all import desktop_profile, desktop_runs, finish, global_progress, pytest_run, read
+from run_all import amd64_blocked, desktop_profile, desktop_runs, finish, global_progress, host_paths, pytest_run, read
 
 from vmtest.config import REPO_ROOT, native_settings
 from vmtest.job_control import (
@@ -386,6 +386,8 @@ screenshot_on_failure = false
                 state["selected_cases"] = len(nodes)
             if not nodes and not desktop and not lab:
                 raise ValueError("No matching suites in this build")
+    if arch == "amd64" and not previous and not args.selection:
+        state["blocked_modules"] = amd64_blocked(policy, read(registry)["suites"])
     (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
     print("Batch:", work, json.dumps(state), flush=True)
     if args.preflight:
@@ -418,12 +420,8 @@ screenshot_on_failure = false
         os.environ.pop("VMTEST_ROSTESTS_CATALOG")
         os.environ.pop("VMTEST_ROSTESTS_CONFIG")
         if not previous and not args.selection and not args.apps_only:
-            runs.append(
-                pytest_run(
-                    work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"]
-                )
-            )
-        code = finish(output, runs)
+            runs.append(pytest_run(work, "host", host_paths()))
+        code = finish(output, runs, blocked=state.get("blocked_modules"))
         if job:
             (tmp / "reported").touch(exist_ok=False)
         return code

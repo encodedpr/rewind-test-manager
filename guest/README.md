@@ -46,3 +46,7 @@ def check_desktop(ahk_guest):
 Run only trusted test code on isolated, disposable guests. COM2 has no authentication. Shell commands have the guest user's permissions and can change files outside the file API. Never supply untrusted strings as commands.
 
 Rebuild the desktop CD and its snapshot together when the client changes. From the repository root, use `python scripts/pack_rostests.py --ahk BUILD OUT` with an i386 Debug build and a fresh output directory. See the [runner guide](../README.md) for prerequisites and normal staging.
+
+## Native test ports
+
+The first QEMU UART carries kernel debug output at 115200 baud by default. KDBG receives keyboard commands from the QEMU monitor. The second UART carries the native test protocol. On AMD64, if the guest has no COM2 and maps COM1 to \Device\Serial0, the runner opens that alias for the second UART. The host waits for the same READY frame before taking the snapshot.

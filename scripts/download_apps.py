@@ -94,7 +94,7 @@ if __name__ == "__main__":
     lab = tomllib.loads(args.config.read_text(encoding="utf8"))
     os.chdir(Path(__file__).resolve().parents[1])
     states = sync(
-        Path(lab.get("packages", "packages.txt")), Path(lab["apps"]), lab.get("download_timeout_s", 60)
+        Path(lab.get("packages", "tests/packages.txt")), Path(lab["apps"]), lab.get("download_timeout_s", 60)
     )
     for name, state in states.items():
         if state not in ("verified", "downloaded"):

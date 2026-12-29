@@ -159,7 +159,7 @@ def test_snapshot_policy_is_per_native_profile():
     assert admin.upgrade(cfg, "i386")["targets"]["reactos"]["snapshot_policy"] == "golden"
 
 
-def test_apps_default_on_only_for_reactos_i386():
+def test_reactos_module_defaults_and_legacy_profiles():
     from vmtest import admin
     cfg = admin.defaults()
     target = cfg["targets"]["reactos"]
@@ -168,9 +168,14 @@ def test_apps_default_on_only_for_reactos_i386():
     admin.validate(admin.upgrade(cfg, "i386"))
     assert target["tests"]["modules"]["apps"] is False
     assert cfg["targets"]["w2k3"]["tests"]["modules"] == {"apps":True, "wine":False, "api":False}
-    cfg["targets"]["ros-amd64"]["tests"]["modules"]["apps"] = True
-    with pytest.raises(ValueError):
-        admin.validate(cfg)
+    amd = cfg["targets"]["ros-amd64"]
+    amd["enabled"] = True
+    cfg["push_target"] = "ros-amd64"
+    modules = amd["tests"]["modules"]
+    assert all(modules[k] for k in ("wine", "api", "kernel", "other", "apps", "lab"))
+    del modules["apps"], modules["lab"]
+    admin.validate(admin.upgrade(cfg, "i386"))
+    assert modules["apps"] and modules["lab"]
 
 
 @pytest.mark.parametrize("system", ["w2k3", "xp-sp3", "win7-x86"])

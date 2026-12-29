@@ -180,8 +180,21 @@ int main(void)
         return 2;
     serial = CreateFileA("\\\\.\\COM2", GENERIC_READ | GENERIC_WRITE, 0, NULL,
                          OPEN_EXISTING, 0, NULL);
+#ifdef _WIN64
+    /* AMD64 may enumerate only the second UART. The kernel owns the first,
+       so serial.sys names the remaining port Serial0 and exposes it as COM1. */
+    if (serial == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
+        char target[64];
+        if (!QueryDosDeviceA("COM1", target, sizeof(target)) ||
+            lstrcmpiA(target, "\\Device\\Serial0") != 0)
+            fail("COM2 open", ERROR_FILE_NOT_FOUND);
+        debug("VMTEST-UART COM2 absent, trying COM1 (Serial0)\n");
+        serial = CreateFileA("\\\\.\\COM1", GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                             OPEN_EXISTING, 0, NULL);
+    }
+#endif
     if (serial == INVALID_HANDLE_VALUE)
-        fail("COM2 open", GetLastError());
+        fail("test UART open", GetLastError());
     port.DCBlength = sizeof(port);
     port.BaudRate = VMTEST_BAUD;
     port.fBinary = TRUE;

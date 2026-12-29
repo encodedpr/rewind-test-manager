@@ -230,8 +230,7 @@ def pack(
             paths[dest] = Path(drop["path"])
         if NETWORK_EXE in binaries:
             if (
-                arch != "i386"
-                or registry["suites"][NETWORK_EXE] != NETWORK_CASES
+                registry["suites"][NETWORK_EXE] != NETWORK_CASES
                 or "reactos/bin/" + NETWORK_EXE in occupied
                 or NETWORK_EXE in registry["drops"]
             ):
@@ -308,6 +307,8 @@ def pack(
             ],
             check=True,
         )
+        if pe_header(binary.read_bytes())[1] != arch:
+            raise ValueError("Wrong networking probe architecture")
         native["reactos/bin/" + NETWORK_EXE] = binary
     runner = out / "runner.exe"
     if reproducible and (not (all_visible or ahk) or reuse):

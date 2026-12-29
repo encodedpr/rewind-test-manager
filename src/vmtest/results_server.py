@@ -408,6 +408,28 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
             except (OSError, TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError):
                 self.send_error(404)
 
+        def _case_source(self, case, folder):
+            if not deployment or case.get("test_source"):
+                return
+            key = case.get("job_id")
+            if not key and re.fullmatch(_RUN, case.get("source_run", "")):
+                state = _read_json(folder / (case["source_run"] + ".state"))
+                key = (state or {}).get("job")
+                if not key and folder.name.startswith("run-global-"):
+                    jobs = {(s or {}).get("job") for p in folder.glob("run-*.state") if (s := _read_json(p))}
+                    jobs.discard(None)
+                    if len(jobs) == 1:
+                        key = jobs.pop()
+            if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key):
+                return
+            lookup = worker_view._safe(deployment / "status", key + ".sources.json")
+            if lookup:
+                node = case.get("nodeid", "").partition("[")[0]
+                source = (_read_json(lookup) or {}).get(node)
+                if source and html_report._source_link(dict(case, test_source=source), "test_source", "Test entry"):
+                    case["test_source"] = source
+                    return source
+
         def _report(self, path):
             parent, _, name = path.rpartition("/")
             directory = path.removesuffix("/")
@@ -433,6 +455,9 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                 case = _read_json(root / match[1] / f"case-{match[2]}.json")
                 if case and case.get("target") == "host":
                     raise FileNotFoundError
+            extra = self._case_source(case, file.parent) if case and name.startswith("case-") else None
+            if extra and name.endswith(".json"):
+                return self._text(json.dumps(case), "application/json")
             if name.startswith(("summary.", "part-")) or (name == "progress.html" and not parent.startswith("run-global-")):
                 if page := _site_report(file.parent, name):
                     return self._text(page, _TYPES.get(file.suffix, "text/plain; charset=utf-8"))
@@ -462,6 +487,10 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
                     if marker and b"<main>" not in head:
                         head = head.replace(b"ros-vm-tests</title>", PRODUCT.encode() + b"</title>", 1)
                         prefix = head + b"<body><header>" + WORDMARK.encode() + rest
+                    if extra:
+                        label = f"{extra['function']} {extra['path']}#L{extra['line']}"
+                        link = html_report._source_link(case, "test_source", label)
+                        prefix = prefix.replace(b"</h1>", f'</h1><p class="details">Test entry <code>{link}</code></p>'.encode(), 1)
                     self.wfile.write(_archive_navigation(prefix, case))
                 shutil.copyfileobj(source, self.wfile)
 

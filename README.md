@@ -6,11 +6,13 @@ See the [guest client](guest/README.md) for the Python API and COM2 protocol, or
 
 ## Start here
 
+Guest tests live in [reactos-rewind-tests](https://github.com/encodedpr/reactos-rewind-tests), pinned under `tests/`. Clone with `git clone --recurse-submodules https://github.com/encodedpr/rewind-test-manager.git`. In an existing checkout run `git submodule update --init` after updating Rewind. Keep private inputs outside the submodule.
+
 Use Python 3.11+ and pytest 8+. From the repository root, list tests or check the host without booting a guest.
 
 ```sh
 python -B -m pytest --collect-only -q
-python -B -m pytest -q -p no:cacheprovider tests/test_host.py tests/test_native.py tests/test_staging.py tests/test_summary.py tests/test_applications.py
+python -B -m pytest -q -p no:cacheprovider checks
 ```
 
 For guest runs install QEMU with qemu-img and use an appropriate RosBE or MinGW toolchain. Build Debug `livecd`, `bootcd` and `modules/rostests/all` with `ENABLE_ROSTESTS=ON`. The OS and tests must match in revision and architecture.
@@ -29,7 +31,7 @@ snapshot_policy = "golden" # Or "worker" for an independent boot per native work
 # Paste iso and catalog from --stage-only here for the i386 run.
 apps = "results/Apps"
 media = "../ahk_tests/Media"
-packages = "packages.txt"
+packages = "tests/packages.txt"
 app_report = "results/app-requirements.json"
 toolchain = ['C:\RosBE\i386\bin', 'C:\RosBE\bin']
 
@@ -61,7 +63,7 @@ Runs skip targets without a readable, nonempty ISO. Staging refreshes the catalo
 
 For native runs, `golden` saves one clean boot per target and build under `cache/snapshots`. Workers restore private copies before every case. Retries reuse it if the media, QEMU and VM settings still match. Override `snapshot_policy` inside a target table or in **Admin → VM targets** for managed jobs.
 
-ReactOS uses FAT32. AMD64 runs native and host tests. The ReactOS MinGW AMD64 build omits kmtests. Server 2003 runs the installed App cases on a verified private snapshot and accepts NTFS. Use a prepared `[installed]` profile with `target = "ws2003"`, pinned raw disk, startup sequence and the `[desktop.baseline]` printed by [prepare_desktop.py](scripts/prepare_desktop.py). Keep the CD, snapshot and isolation proof together.
+ReactOS uses FAT32. AMD64 runs the native tests supplied by the build and eight Rewind networking probes. The summary lists blocked modules separately. MinGW AMD64 omits kmtests, and Apps and the private live lab require i386. Server 2003 runs the installed App cases on a verified private snapshot and accepts NTFS. Use a prepared `[installed]` profile with `target = "ws2003"`, pinned raw disk, startup sequence and the `[desktop.baseline]` printed by [prepare_desktop.py](scripts/prepare_desktop.py). Keep the CD, snapshot and isolation proof together.
 
 ## Add tests by directory
 
@@ -69,7 +71,7 @@ Put pytest files under `tests/test_*.py` or matching guest executables under [te
 
 On the [managed worker](deploy/README.md), full ReactOS i386 jobs include Python Apps by default. Open **Settings → VM targets → Test modules and suites** to set each target's defaults. Expand a module to change individual suites. In **Jobs**, choose **Choose modules and suites** to narrow one run. Disabled suites stay locked until the target is edited. Local `run_all.py --profile` uses the same settings. In history, **Only changed results** hides unchanged tests and timing-only differences. Assertion deltas remain visible even when the test outcome stays the same.
 
-For local i386 Apps, set `desktops = true` and supply `installed` and `live` preparation profiles without a baseline. Set package, fixture program and service overrides under `[suite."7-Zip/9.20"]` or the appropriate [suite name](src/vmtest/applications/catalog.json). Keep passwords in the environment. `--check-apps` lists missing inputs. The downloader verifies SHA-256, leaves existing files alone and exits nonzero for incomplete lists. Entries with dashes need manual verification. Use a dedicated Apps folder. Every file in it goes on the CD.
+For local i386 Apps, set `desktops = true` and supply `installed` and `live` preparation profiles without a baseline. Set package, fixture program and service overrides under `[suite."7-Zip/9.20"]` or the appropriate [suite name](tests/plugins/applications/catalog.json). Keep passwords in the environment. `--check-apps` lists missing inputs. The downloader verifies SHA-256, leaves existing files alone and exits nonzero for incomplete lists. Entries with dashes need manual verification. Use a dedicated Apps folder. Every file in it goes on the CD.
 
 Router tests require a dedicated isolated `VMTEST_TARGETS` file and explicit `VMTEST_TARGET`. Installer tests can overwrite a disposable disk. Keep those targets separate from installed desktops.
 

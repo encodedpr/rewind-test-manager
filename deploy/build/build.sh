@@ -55,10 +55,22 @@ run=(docker run --rm --network none --read-only --cap-drop ALL
      -e VMTEST_ARCH="$arch" -e PREFIX="$prefix" -e CMAKE_BUILD_PARALLEL_LEVEL="$parallel"
      -e VMTEST_FAIL_LIMIT="$fail_limit"
      -e TMPDIR=/tmp -e HOME=/tmp -v /tmp)
+router=OFF
 if [[ $# == 3 ]]; then
     [[ $3 =~ ^[0-9a-f]{64}$ ]] || exit 2
+    # Only a matching queue receipt can select the router build preset.
+    if [[ -f $root/queue/$3.json ]]; then
+        router=$(python3 -I -c 'import json, sys
+with open(sys.argv[1]) as f:
+    job = json.load(f)
+if job.get("sha") != sys.argv[2]:
+    sys.exit("Build revision does not match receipt")
+print("ON" if job.get("branch") == "reactos-router" else "OFF")' "$root/queue/$3.json" "$sha")
+    fi
     run+=(--label "vmtest.job=$3")
 fi
+run+=(-e ROUTER_BUILD="$router")
+echo "ReactOS $arch: ENABLE_ROSTESTS=ON ENABLE_ROSAPPS=$router ENABLE_ROUTER_SERVICES=$router"
 record="$jobs/$sha.log"
 {
     echo "$(date -u +%FT%TZ) $(hostname) $(id -un) $mode $sha $image"
@@ -100,7 +112,7 @@ if (( tmp_gib )); then
               -e VMTEST_COMPILER_TMP_GIB="$tmp_gib")
 fi
 # An identical completed build can supply the files again after ISO cleanup.
-recipe=$(printf '%s\n' "$sha" "$arch" "$image" "$(sha256sum build.sh gcc12.cmake)" | sha256sum)
+recipe=$(printf '%s\n' "$sha" "$arch" "$router" "$image" "$(sha256sum build.sh gcc12.cmake)" | sha256sum)
 stamp="$job/compiled.sha256"
 if [[ $mode == full && -f $stamp && ! -L $stamp && $(<"$stamp") == "$recipe" &&
       -x $job/output/host-tools/bin/mkisofs && -f $job/output/boot/livecd.Debug.lst ]]; then
@@ -123,7 +135,8 @@ else
     cmake -S source -B output -G Ninja -DCMAKE_TOOLCHAIN_FILE=toolchain-gcc.cmake \
         -DCMAKE_CXX_FLAGS=-fno-tree-dominator-opts \
         -DCMAKE_PROJECT_REACTOS_INCLUDE=/gcc12.cmake \
-        -DARCH="$VMTEST_ARCH" -DCMAKE_BUILD_TYPE=Debug -DENABLE_ROSTESTS:BOOL=ON
+        -DARCH="$VMTEST_ARCH" -DCMAKE_BUILD_TYPE=Debug -DENABLE_ROSTESTS:BOOL=ON \
+        -DENABLE_ROSAPPS:BOOL="$ROUTER_BUILD" -DENABLE_ROUTER_SERVICES:BOOL="$ROUTER_BUILD"
     if [[ -n ${VMTEST_COMPILER_TMP_GIB:-} ]]; then
         export TMPDIR=/compiler-tmp
         test "$(findmnt -n -o FSTYPE -T "$TMPDIR")" = tmpfs

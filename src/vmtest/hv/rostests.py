@@ -101,6 +101,19 @@ class Dispatch:
         log = root / "boot.log"
         self.boot_debug = log.read_bytes() if log.is_file() else b""
 
+    def wait_ready(self):
+        # Poll COM1 for early kernel stops while waiting for the first COM2 frame.
+        self.conn.settimeout(self.cfg["serial_poll_s"])
+        self.deadline = time.monotonic() + self.cfg["boot_timeout_s"]
+        self.offset = 0
+        expected = b"READY\n"
+        while expected:
+            chunk = self.read(len(expected))
+            if not chunk or not expected.startswith(chunk):
+                raise ValueError("Unexpected native guest handshake")
+            expected = expected[len(chunk):]
+        self.boot_debug = (self.root / "boot.log").read_bytes()
+
     def monitor(self, command):
         with (self.root / "qemu.log").open("rb") as log:
             log.seek(0, 2)
@@ -153,7 +166,7 @@ class Dispatch:
                 check_debugger(tail, self.proc)
                 if b"VMTEST-ERROR" in tail:
                     raise OSError("Guest stopped: " + tail[-200:].decode("ascii", "replace"))
-        raise TimeoutError("Native case deadline exceeded")
+        raise TimeoutError("Guest boot deadline exceeded" if self.first else "Native case deadline exceeded")
 
 
 @contextmanager
@@ -165,14 +178,10 @@ def dispatch_guest(image, root, expected, cfg, baseline=None, *, preparing=False
                         baseline=baseline, preparing=preparing) as (proc, digest):
             conn, _ = server.accept()
             with conn:
-                conn.settimeout(cfg["boot_timeout_s"])
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                if baseline is None:
-                    with conn.makefile("rb", buffering=0) as reader:
-                        if reader.readline(16) != b"READY\n":
-                            raise ValueError("Unexpected native guest handshake")
                 guest = Dispatch(root, proc, conn, cfg)
                 if baseline is None:
+                    guest.wait_ready()
                     guest.monitor("savevm " + cfg["snapshot"])
                 else:
                     guest.first = False  # The first case also starts with loadvm.
@@ -212,9 +221,14 @@ def golden_snapshot(cache, image, expected, cfg, commit):
             raise ValueError("Invalid snapshot job ID")
         with TemporaryDirectory(dir=cache, prefix=f"prepare-{job}-") as tmp:
             root = Path(tmp) / "master"
-            with dispatch_guest(image, root, expected, cfg, preparing=True) as (guest, _):
-                guest.monitor("loadvm " + cfg["snapshot"])
-                boot = guest.boot_debug
+            try:
+                with dispatch_guest(image, root, expected, cfg, preparing=True) as (guest, _):
+                    guest.monitor("loadvm " + cfg["snapshot"])
+                    boot = guest.boot_debug
+            except (OSError, ValueError):
+                if (root / "boot.log").is_file():
+                    (root / "boot.log").replace(cache / f"failed-boot-{job}.log")
+                raise
             media = json.loads((root / "media.json").read_bytes())
             if media.get("reactos_commit", commit) != commit or media["disk_filesystem"] != "FAT32":
                 raise ValueError("Unexpected native snapshot revision or filesystem")

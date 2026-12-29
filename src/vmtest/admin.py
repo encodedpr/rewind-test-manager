@@ -69,10 +69,13 @@ def upgrade(cfg, arch):
                     if isinstance(modules, dict):
                         modules.setdefault("wine", False)
                         modules.setdefault("api", False)
-                elif target["os"] == "reactos" and isinstance(target["tests"], dict):
+                elif target["os"] not in job_control.WINDOWS and isinstance(target["tests"], dict):
                     modules = target["tests"].get("modules")
                     if isinstance(modules, dict):
-                        modules.setdefault("lab", all(modules.get(k) for k in job_control.NATIVE_MODULES))
+                        full = all(modules.get(k) for k in job_control.NATIVE_MODULES)
+                        modules.setdefault("lab", full)
+                        if target["os"] == "ros-amd64":
+                            modules.setdefault("apps", full)
     return cfg
 
 
@@ -453,7 +456,7 @@ function modules(box,os,defaults,limit=null,native=null){
   const arch=os==='ros-amd64'?'amd64':'i386';
   const names=new Set(native||Object.entries(index.versions).filter(([id])=>id.endsWith('/'+arch))
     .flatMap(([,hash])=>index.lists[hash].map(n=>n.split(':')[0])));
-  if(os==='reactos')for(const n of ['kernel','links','native','performance','platform','services'])names.add('lab/'+n);
+  if(!windows(os))for(const n of ['kernel','links','native','performance','platform','services'])names.add('lab/'+n);
   if(!limit)Object.keys(rules.suites).forEach(n=>names.add(n));
   for(const [name,installed] of Object.entries(index.apps))if(installed||!windows(os))names.add(name);
   const bar=document.createElement('div'), search=document.createElement('input');
@@ -479,6 +482,7 @@ function modules(box,os,defaults,limit=null,native=null){
       toggle.indeterminate=selectable.some(x=>x.check.checked!==toggle.checked);
       toggle.disabled=!!limit&&!limit.modules[key]&&!selectable.length;
       count.textContent=options.length?n+' / '+options.length+' suites':'No known suites';
+      if(arch==='amd64'&&['apps','lab'].includes(key))count.textContent+=' · Blocked (requires i386)';
       if(toggle.disabled)count.textContent+=' · Locked';
       else if(limit&&selectable.length<options.length)count.textContent+=' · '+(options.length-selectable.length)+' locked';
       else if(toggle.indeterminate)count.textContent+=rules.modules[key]?' · New suites on':' · New suites off';
@@ -628,12 +632,13 @@ function catalog(){
   const profile=profiles[target.value], rules=profile?.tests;
   const eligible=rules?names.filter(n=>on(rules,n.split(':')[0])).length:0;
   scope.options[1].disabled=!eligible;
-  const apps=rules&&Object.keys(index.apps).some(n=>on(rules,n));
+  const apps=arch==='i386'&&rules&&Object.keys(index.apps).some(n=>on(rules,n));
   scope.options[2].disabled=!apps;
   scope.options[3].disabled=!profile;
   if(scope.selectedOptions[0]?.disabled)scope.value='all';
   $('coverage').textContent=names.length?eligible+' of '+names.length+' native cases enabled'+(apps?' · Apps enabled':''):
     'No catalog yet. Module defaults apply when the build discovers its suites.';
+  if(arch==='amd64')$('coverage').textContent+=' Apps and live regressions require i386. Kernel tests require a built kmtest driver.';
   $('jobModules').hidden=scope.value!=='custom';
   if(scope.value==='custom'){
     modules($('jobModules'),profile.os,rules,rules,names.length?names.map(n=>n.split(':')[0]):null);

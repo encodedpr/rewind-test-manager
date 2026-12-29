@@ -306,7 +306,10 @@ def _source_link(row, key, label):
         return ""
     url = source["url"]
     match = re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/blob/([0-9a-f]{40})/[\w./+-]+#L[1-9]\d*", url)
-    if not match or match[1] != row.get("reactos_commit") or "/../" in url:
+    rewind = url.startswith(("https://github.com/encodedpr/rewind-test-manager/blob/",
+                             "https://github.com/encodedpr/reactos-rewind-tests/blob/"))
+    revision = source.get("revision") if rewind else row.get("reactos_commit") or source.get("commit")
+    if not match or match[1] != revision or "/../" in url:
         return ""
     return f'<a href="{_e(url)}" rel="noreferrer">{_e(label)}</a>'
 
@@ -713,6 +716,8 @@ def _summary(directory, data, groups):
                f'<div class="head"><h1>{_e(title)}</h1><div class="elapsed">Elapsed {_duration(data.get("duration_s"))}</div></div>']
     for commit in data.get("reactos_commits", []):
         content.append(f'<p class="details">ReactOS commit <code>{_e(commit)}</code></p>')
+    for name, reason in data.get("blocked_modules", {}).items():
+        content.append(f'<p class="details"><b>Blocked · {_e(name)}</b> {_e(reason)}</p>')
     bars = "".join(f'<i class="{_tone(k)}" style="flex:{totals[k]}"></i>' for k in keys if totals.get(k))
     content.append(f'<div aria-hidden="true" class="track">{bars}</div>')
     content.append(_comparison(directory, data.get("comparison")))

@@ -9,3 +9,5 @@ ENV PATH="/opt/venv/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     procps util-linux qemu-system-x86 qemu-utils \
     && pip install --no-cache-dir 'pillow>=10' && apt-get clean
+# The AMD64 SEH host plugin includes GCC's GMP, MPFR and MPC headers.
+RUN apt-get update && apt-get install -y --no-install-recommends libmpc-dev && apt-get clean

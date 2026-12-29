@@ -147,7 +147,7 @@ def test_selected_job_mounts_only_requested_nodes_and_cleans_on_cancel(lab, monk
     monkeypatch.setattr(push_worker.os, "getuid", lambda: 1000, raising=False)
     monkeypatch.setattr(push_worker.os, "getgid", lambda: 1000, raising=False)
     monkeypatch.setattr(push_worker, "running_vms", lambda _: 0)
-    monkeypatch.setattr(push_worker, "freeze_runner", lambda root, scratch: scratch / "runner")
+    Path("status/installed.sha256").write_bytes(b"")
     stopped = []
     monkeypatch.setattr(push_worker, "stop_containers", stopped.append)
     def run(args, **kw):
@@ -208,7 +208,7 @@ def test_module_validation_blocks_empty_unknown_and_wrong_arch(lab):
         with pytest.raises(ValueError):
             action("start", target="reactos", selection=dict(modules=modules, suites=suites))
     cfg = admin.defaults()
-    cfg["targets"]["ros-amd64"]["tests"]["suites"]["7-Zip/9.20"] = True
+    cfg["targets"]["ros-amd64"]["tests"]["suites"]["bogus/app"] = True
     with pytest.raises(ValueError):
         admin.validate(cfg)
 
@@ -240,7 +240,14 @@ def test_live_labs_respect_profile_and_job_locks():
     import copy
     base = control.default_tests("reactos")
     assert set(control.lab_suites(base)) == set(control.LAB_SUITES)
-    assert not control.lab_suites(control.default_tests("ros-amd64"))
+    amd = control.default_tests("ros-amd64")
+    assert set(control.lab_suites(amd)) == set(control.LAB_SUITES)
+    assert control.app_suites(amd)
+    assert control.validate_tests(dict(modules=dict.fromkeys(control.NATIVE_MODULES, True), suites={}), "ros-amd64")
+    for key in control.NATIVE_MODULES:
+        amd["modules"][key] = False
+    with pytest.raises(ValueError, match="native"):
+        control.validate_tests(amd, "ros-amd64")
     assert not control.lab_suites(control.default_tests("w2k3"))
     base["suites"]["lab/services"] = False
     with pytest.raises(ValueError, match="locked"):
@@ -260,6 +267,10 @@ def test_queue_reorders_between_jobs(lab):
     a, _ = action("start", target="reactos", selection="all")
     Path("status", key + ".txt").write_text("Testing")
     b, _ = action("start", target="reactos", selection="all")
+    # ZFS can give both synthetic receipts the same mtime. Set their intended order.
+    import os
+    os.utime(a, (1, 1))
+    os.utime(b, (2, 2))
     action("up", b.stem)
     c, _ = action("start", target="reactos", selection="all")
     jobs = push_worker.next_receipts(Path("queue"), Path("status/manual"))

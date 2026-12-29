@@ -24,15 +24,12 @@ def default_tests(os_id, apps=True):
     if os_id in WINDOWS:
         return dict(modules=dict(wine=False, api=False, apps=apps), suites={})
     modules = dict.fromkeys(NATIVE_MODULES, True)
-    if os_id == "reactos":
-        modules["lab"] = True
-    if os_id != "ros-amd64":
-        modules["apps"] = apps
+    modules.update(lab=True, apps=apps)
     return dict(modules=modules, suites={})
 
 
 def app_catalog():
-    return json.loads(Path(__file__).with_name("applications").joinpath("catalog.json").read_bytes())["suites"]
+    return json.loads(Path(__file__).resolve().parents[2].joinpath("tests/plugins/applications/catalog.json").read_bytes())["suites"]
 
 
 def module(name):
@@ -70,6 +67,8 @@ def validate_tests(tests, os_id, limit=None):
     modules, suites = tests["modules"], tests["suites"]
     expected = default_tests(os_id)["modules"]
     # Keep old explicit job selections byte-for-byte compatible on retry.
+    if os_id == "ros-amd64" and modules.keys() == set(NATIVE_MODULES):
+        expected.pop("apps")
     if "lab" not in modules:
         expected.pop("lab", None)
     if (modules.keys() != expected.keys() or len(suites) > 1024
@@ -84,8 +83,11 @@ def validate_tests(tests, os_id, limit=None):
     if limit and (any(on and not limit["modules"].get(k, False) for k, on in modules.items()) or
                   any(enabled(tests, k) and not enabled(limit, k) for k in suites.keys() | limit["suites"].keys())):
         raise ValueError("Selection includes locked tests. Edit the target first.")
-    if not (any(modules.get(k) for k in NATIVE_MODULES) or app_suites(tests) or lab_suites(tests)
-            or any(on and module(name) in NATIVE_MODULES for name, on in suites.items())):
+    native = any(modules.get(k) for k in NATIVE_MODULES) or any(
+        on and module(name) in NATIVE_MODULES for name, on in suites.items())
+    if os_id == "ros-amd64" and not native:
+        raise ValueError("Select a native module or suite. Apps and live regressions require i386.")
+    if not (native or app_suites(tests) or lab_suites(tests)):
         raise ValueError("Select at least one module or suite.")
     return tests
 
@@ -297,7 +299,7 @@ def command(root, results, repository, cfg, index, request, write):
             tests = validate_tests(original.get("tests") or record.get("tests") or limit, target["os"], limit)
     if apps_only or app_nodes:
         allowed = {app_class(name) for name in app_suites(tests)}
-        if not allowed:
+        if arch != "i386" or not allowed:
             raise ValueError("Enable Apps on the i386 profile first.")
         if any(n.split("::")[1] not in allowed for n in app_nodes or []):
             raise ValueError("Selection includes locked App suites. Edit the target first.")
@@ -305,7 +307,7 @@ def command(root, results, repository, cfg, index, request, write):
         nodes = selected_nodes(nodes, visible)
         if not set(nodes).issubset(native_nodes(tests, visible)):
             raise ValueError("Selection includes locked native suites. Edit the target first.")
-    elif visible and not native_nodes(tests, visible) and not app_suites(tests) and not lab_suites(tests):
+    elif visible and not native_nodes(tests, visible) and (arch == "amd64" or not (app_suites(tests) or lab_suites(tests))):
         raise ValueError("No matching suites in this build.")
     queued = dict(repository=repository, branch=record["branch"], sha=sha, profile=profile, arch=arch,
                   received=datetime.now(timezone.utc).isoformat(), source=key, action=action, nodes=nodes, tests=tests)

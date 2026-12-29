@@ -229,7 +229,7 @@ def test_rostests_inventory(local_catalog, monkeypatch):
     import runpy
     from pathlib import Path
     monkeypatch.setattr("vmtest.rostests.drop_files", lambda: {})
-    module = runpy.run_path(str(Path(__file__).with_name("test_rostests.py")))
+    module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tests/test_rostests.py"))
     suites = local_catalog["suites"]
     registered = [method.rostest for suite in module.values()
                   if isinstance(suite, type) and suite.__name__.startswith("Test")
@@ -517,7 +517,9 @@ def test_native_failure_never_dumps_screen(tmp_path, monkeypatch):
     assert (tmp_path / "com1-case.log").read_bytes() == b"text\n"
 
 
-def test_build_discovery_uses_linked_table_for_new_suite_names(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arch", ["i386", "amd64"])
+def test_build_discovery_uses_linked_table_for_new_suite_names(tmp_path, monkeypatch, arch):
+    (tmp_path / "CMakeCache.txt").write_text(f"ARCH:STRING={arch}")
     from vmtest import rostests
     monkeypatch.setattr(rostests, "build_identity", lambda _: ("version", "a"*40))
     files = {}
@@ -593,6 +595,29 @@ def test_kdb_backtrace_handles_paging_and_assertion(tmp_path):
         check_debugger(log.read_bytes(), proc)
     assert commands == [b"o", b"ret", b"b", b"t", b"ret", b"spc"]
     assert b"<two>" in log.read_bytes()
+
+
+def test_boot_wait_checks_com1_and_accepts_fragmented_ready(tmp_path):
+    from types import SimpleNamespace
+    from vmtest.hv.rostests import Dispatch, GuestDebuggerStop
+
+    log = tmp_path / "boot.log"
+    replies = iter([b"RE", b"ADY\n"])
+    conn = SimpleNamespace(settimeout=lambda seconds: None, recv=lambda size: next(replies))
+    guest = Dispatch(tmp_path, None, conn, {"boot_timeout_s": 1, "serial_poll_s": 0.01})
+    log.write_bytes(b"booted")
+    guest.wait_ready()
+    assert guest.boot_debug == b"booted"
+
+    def silent(size):
+        raise TimeoutError
+    conn.recv = silent
+    log.write_bytes(b"kdb:> ")
+    with pytest.raises(GuestDebuggerStop):
+        guest.wait_ready()
+    log.write_bytes(b"VMTEST-ERROR 0 COM2 open 2\n")
+    with pytest.raises(OSError, match="COM2 open"):
+        guest.wait_ready()
 
 
 def test_qemu_windows_com1_framing():

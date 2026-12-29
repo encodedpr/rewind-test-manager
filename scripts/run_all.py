@@ -286,12 +286,17 @@ def desktop_runs(work, state, workers, inputs):
     return [job.result() for job in results]
 
 
+def host_paths():
+    paths = ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"]
+    if (REPO_ROOT / "checks").is_dir():
+        paths.append("checks")
+    return paths
+
+
 def host_run(work):
     for key in ("VMTEST_ARCH", "VMTEST_ROSTESTS_CONFIG", "VMTEST_QEMU"):
         os.environ.pop(key, None)
-    return pytest_run(
-        work, "host", ["tests", "--ignore=tests/test_rostests.py", "--ignore=tests/test_ahk.py"]
-    )
+    return pytest_run(work, "host", host_paths())
 
 
 @contextmanager
@@ -327,10 +332,26 @@ def global_progress(work):
         batch.refresh(done=complete, stopped=not complete)
 
 
-def finish(output, runs):
+def amd64_blocked(policy, suites):
+    """Explain missing coverage without adding synthetic tests to guest totals."""
+    tests = policy or job_control.default_tests("ros-amd64")
+    blocked = {}
+    if job_control.app_suites(tests):
+        blocked["Applications"] = "Desktop media and packages require i386."
+    if job_control.lab_suites(tests):
+        blocked["Live regressions"] = "Private lab probes and VM images require i386."
+    if job_control.enabled(tests, "kmtest.exe") and "kmtest.exe" not in suites:
+        blocked["kmtests"] = "This build did not supply kmtest and its driver."
+    return blocked
+
+
+def finish(output, runs, *, blocked=None):
     from merge_runs import collect, write_reports
 
-    write_reports(output, collect(output, runs))
+    data = collect(output, runs)
+    if blocked:
+        data["blocked_modules"] = blocked
+    write_reports(output, data)
     print("Global summary:", output / "summary.html", flush=True)
     return read(output / "summary.json")["exit_code"]
 
@@ -625,6 +646,8 @@ def main():
     try:
         state = stage(lab, work, cfg)
         native_nodes = ["tests/test_rostests.py"]
+        if cfg["arch"] == "amd64":
+            state["blocked_modules"] = amd64_blocked(test_policy, read(Path(state["catalog"]))["suites"])
         if test_policy:
             state.update(tests=test_policy, app_suites=job_control.app_suites(test_policy))
             if args.target != "w2k3":
@@ -633,6 +656,7 @@ def main():
                 state["selected_cases"] = len(native_nodes)
                 # Suite selectors keep large Windows runs below the command-line limit.
                 native_nodes = list(dict.fromkeys(n.rsplit("::", 1)[0] for n in native_nodes))
+        if test_policy or "blocked_modules" in state:
             (work / "stage.json").write_text(json.dumps(state, indent=2), encoding="utf8")
     finally:
         for key, value in previous.items():
@@ -674,7 +698,7 @@ def main():
             )
         if "desktop" in state:
             runs.extend(desktop_runs(work, state, cfg["max_parallel"], inputs))
-        return finish(output, [*runs, host_run(work)])
+        return finish(output, [*runs, host_run(work)], blocked=state.get("blocked_modules"))
 
 
 if __name__ == "__main__":

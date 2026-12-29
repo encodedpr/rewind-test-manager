@@ -4,6 +4,10 @@ Use a dedicated Linux account with Docker access, Git, systemd user services, Py
 
 ## Layout
 
+Initialize the pinned `tests/` submodule with `git submodule update --init` before packaging. From the Rewind checkout run `python -B scripts/index_test_sources.py public-tests.json` and install that generated index at `status/public-tests.json`. It contains published paths, file hashes, revision IDs and entry lines. The worker matches the job manifest and reads the exact ReactOS commit from the local Git mirror. The viewer uses the resulting per-job index without accessing Git. Keep private suites out of the index.
+
+Signed `reactos-router` receipts enable ROSAPPS and ROUTER_SERVICES alongside ROSTESTS on either architecture. Other branches keep the stock build options.
+
 Choose an absolute disk-backed deployment directory and export it as `VMTEST_ROOT`. Install the files listed in `deploy/source-files.txt` from one reviewed checkout into `$VMTEST_ROOT/ci`. Keep the build recipes there and link them from `build/`, which also holds private jobs and logs. Follow the [builder instructions](build/README.md). The worker expects a bare object database named `reactos.git` in the deployment directory and fetches the signed push revision from the configured GitHub repository.
 
 From the deployment directory, create the private directories before launching Compose.
@@ -69,13 +73,13 @@ Register a JSON push webhook at `https://<domain>/hooks/github` with TLS verific
 
 The single worker saves one receipt in `queue/` per signed payload digest. Stage and log files use the same digest in `status/` and `logs/`. Verify that no job is running before moving a stale status marker aside for a retry. The worker validates the packed revision and image digest. It runs native tests, enabled Python Apps and private host checks with container networking disabled and no guest NICs. Review skipped cases and each batch's `stage.json` for coverage.
 
-**Test modules and suites** under **Settings → VM targets** controls automatic pushes, new default jobs and local `run_all.py --profile` runs. Expand Wine tests, API tests, Kernel tests, Other native tests or Applications to change individual suites. Search matches suite names. Bulk buttons apply to all suites, including those hidden by the search. New suites inherit the module setting. Target settings store module switches and only the individual exceptions under `tests`. Existing Apps choices migrate on load. AMD64 runs native modules only. Server 2003 uses installed Apps in its manual workflow.
+**Test modules and suites** under **Settings → VM targets** controls automatic pushes, new default jobs and local `run_all.py --profile` runs. Expand Wine tests, API tests, Kernel tests, Other native tests or Applications to change individual suites. Search matches suite names. Bulk buttons apply to all suites, including those hidden by the search. New suites inherit the module setting. Target settings store module switches and only the individual exceptions under `tests`. Existing Apps choices migrate on load. For automatic AMD64 runs, build the dual-compiler image from [the builder recipe](build/README.md), enable `ros-amd64` and choose it under **Automatic builds**. AMD64 runs all selected native suites including Rewind networking probes. Reports list selected Apps and live regressions as blocked because their media requires i386. Kernel tests are blocked when the build omits kmtest and its driver. Server 2003 uses installed Apps in its manual workflow.
 
 The managed worker checks host capacity before each guest launch through a per-job Unix socket. Native cases start with the first ready guest. More guests join the queue as slots free up, up to the configured maximum. The container needs neither host PID access nor the Docker socket. A running job keeps its frozen runner until completion.
 
 **Python Apps** defaults on for managed ReactOS i386 profiles. Full runs stage a separate matching LiveCD with writable FAT32 folders. Apps run after native cases under the same VM limit. Golden mode caches a separate desktop snapshot keyed by the media and VM settings.
 
-Keep verified installers in `private/Apps`, fixtures in `private/Media` and optional `[desktop]` and `[suite]` overrides in `private/apps.toml` under the deployment root. Override these paths with `VMTEST_APPS_DIR`, `VMTEST_MEDIA_DIR` and `VMTEST_APP_PROFILE` within `private/`. Use a dedicated fixture directory. Only matching SHA-256 entries from `ci/packages.txt` are packaged as installers. Missing prerequisites appear as skipped cases. No results are sent to GitHub.
+Keep verified installers in `private/Apps`, fixtures in `private/Media` and optional `[desktop]` and `[suite]` overrides in `private/apps.toml` under the deployment root. Override these paths with `VMTEST_APPS_DIR`, `VMTEST_MEDIA_DIR` and `VMTEST_APP_PROFILE` within `private/`. Use a dedicated fixture directory. Only matching SHA-256 entries from `ci/tests/packages.txt` are packaged as installers. Missing prerequisites appear as skipped cases. No results are sent to GitHub.
 
 
 ## Settings

@@ -300,7 +300,8 @@ def main():
                 update("Test selection locked or unavailable - run failed")
                 continue
         apps = bool(
-            policy
+            arch == "i386"
+            and policy
             and receipt.parent != manual
             and (job.get("nodes") is None or job.get("app_nodes"))
             and job_control.app_suites(policy)
@@ -410,6 +411,11 @@ def main():
                         )
                 publish_subjects(mirror, [sha])
                 runner = freeze_runner(root, scratch)
+                from vmtest.source_links import job_sources
+
+                sources = job_sources(root, Path(mirror), builds / sha, key, sha, arch)
+                admin.write(status.with_suffix(".sources.json"), sources)
+                (runner / "test-sources.json").write_bytes(sources)
                 work = scratch / "work"
                 work.mkdir()
                 memory = f"{cfg['test_memory']}g" if cfg else os.getenv("VMTEST_TEST_MEMORY", "8g")
@@ -489,7 +495,7 @@ def main():
                         "--media",
                         "/media",
                         "--packages",
-                        "/ci/packages.txt",
+                        "/ci/tests/packages.txt",
                         str(build / "output"),
                         "/scratch/ui",
                     )

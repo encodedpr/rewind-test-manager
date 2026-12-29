@@ -258,10 +258,9 @@ def generate(build):
         suites[exe] = names
     # Retain the order of the original two-case CD.
     first = {exe: suites[exe] for exe, _ in (case.split(":") for case in SMOKE)}
-    if arch == "i386":
-        if any(name.lower() == NETWORK_EXE for name in suites):
-            raise ValueError("ReactOS suite conflicts with Rewind networking probes")
-        first[NETWORK_EXE] = NETWORK_CASES
+    if any(name.lower() == NETWORK_EXE for name in suites):
+        raise ValueError("ReactOS suite conflicts with Rewind networking probes")
+    first[NETWORK_EXE] = NETWORK_CASES
     return {"build": version, "reactos_commit": commit, "arch": arch, "suites": {**first, **suites}}
 
 

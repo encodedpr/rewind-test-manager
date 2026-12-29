@@ -1,6 +1,7 @@
 """Resolve ReactOS test entry points from a local Git object database."""
 from collections import defaultdict
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import posixpath
@@ -49,11 +50,12 @@ def local_revisions(rows):
 def _index(repo, commit):
     # Read the actual commit once, independent of the branch or local edits.
     lines = _git(repo, "grep", "--no-color", "-nE",
-                 r'^[[:space:]]*(START_TEST|add_executable|[a-zA-Z0-9_./-]+\.c|#include "\.\./|[{].*Test_)',
+                 r'^[[:space:]]*(START_TEST|add_executable|add_library|target_link_libraries|#define Test_|[a-zA-Z0-9_./-]+\.c|#include "\.\./|[{].*Test_)',
                  commit, "--", "modules/rostests").decode("utf8", "replace")
     targets = {}
     methods = defaultdict(list)
     sources = defaultdict(set)
+    libraries, linked = {}, defaultdict(list)
     kernel = {}
     loader = set()
     for record in lines.splitlines():
@@ -63,17 +65,30 @@ def _index(repo, commit):
         if filename == "CMakeLists.txt":
             if target := re.match(r"add_executable\((\w+)\b", text):
                 targets[target[1] + ".exe"] = folder
+            if "add_executable(delayimp_${testname}_apitest " in text:
+                for variant in ("nohook", "globalhook", "runtimehook"):
+                    targets[f"delayimp_{variant}_apitest.exe"] = folder
+            if lib := re.match(r"add_library\((\w+_test_lib)\b", text):
+                libraries[lib[1]] = folder
+            if link := re.match(r"target_link_libraries\((\w+)\s+(.*)", text):
+                linked[folder].extend(re.findall(r"\b\w+_test_lib\b", link[2]))
         if filename == "CMakeLists.txt" or text.startswith('#include "../'):
             if source := re.match(r'(?:#include ")?([\w./-]+\.(?:c|cpp))\b', text):
                 sources[folder].add(posixpath.normpath(folder + "/" + source[1]))
         if filename.endswith((".c", ".cpp", ".h")):
             if name := re.match(r"START_TEST\s*\(\s*(\w+)\s*\)", text):
                 methods[name[1]].append((path, int(line)))
+            if alias := re.match(r"#define Test_\w+\s+Test_(\w+)$", text):
+                methods[alias[1]].append((path, int(line)))
             if filename == "testlist.c" and "/kmtests/" in path:
                 if alias := re.match(r'[{]\s*"-?(\w+)",\s*Test_(\w+)', text):
                     kernel[alias[1]] = alias[2]
                     if folder.endswith("/kmtest"):
                         loader.add(alias[2])
+    for folder, deps in linked.items():
+        for dep in deps:
+            if dep in libraries:
+                sources[folder].add(libraries[dep] + "/")
     return targets, methods, sources, kernel, loader
 
 
@@ -117,6 +132,15 @@ def _failures(repo, commit, cases, directory):
 def annotate_sources(rows, repo=None, *, directory=None):
     """Attach revision-pinned links only for unambiguous native entry points."""
     repo = repo or os.getenv("VMTEST_REACTOS_SOURCE") or REPO_ROOT.parent / "reactos"
+    # The isolated runner has no Git metadata. The worker resolves its pinned catalog before launch.
+    index = REPO_ROOT / "test-sources.json"
+    if os.getenv("VMTEST_BATCH") and repo == REPO_ROOT.parent / "reactos" and index.is_file():
+        lookup = json.loads(index.read_bytes())
+        for row in rows:
+            if row.get("target") != "host" and (source := lookup.get(row.get("nodeid", "").partition("[")[0])):
+                if source.get("revision") or row.get("reactos_commit") in (None, source.get("commit")):
+                    row["test_source"] = source
+        return
     groups = defaultdict(list)
     for row in rows:
         if not row.get("native_selected") or not isinstance(row.get("command"), str):
@@ -143,7 +167,15 @@ def annotate_sources(rows, repo=None, *, directory=None):
             if exe == "kmtest.exe":
                 name = kernel.get(name, name)
             hits = [(p, n) for p, n in methods.get(name, ())
-                    if p.startswith(folder + "/") or p in sources[folder]]
+                    if p.startswith(folder + "/") or p in sources[folder]
+                    or any(p.startswith(d) for d in sources[folder] if d.endswith("/"))]
+            if row.get("target") in ("reactos", "reactos-amd64"):
+                amd64 = row["target"] == "reactos-amd64"
+                other = "/i386/" if amd64 else "/amd64/"
+                hits = [(p, n) for p, n in hits if other not in p]
+                # Wine ntdll supplies an empty i386 entry under the other preprocessor branch.
+                if exe == "ntdll_winetest.exe" and name == "unwind" and len(hits) == 2 and hits[0][0] == hits[1][0]:
+                    hits = [hits[0 if amd64 else 1]]
             if len(hits) > 1:
                 hits = [(p, n) for p, n in hits if p in sources[folder]]
                 # kmtest.exe checks its own table before passing a name to the driver.
@@ -159,3 +191,65 @@ def annotate_sources(rows, repo=None, *, directory=None):
                 _failures(repo, commit, linked, directory)
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 continue
+
+
+def public_entries(manifest, published):
+    """Only link files with a verified checkout hash from the public index."""
+    from .job_control import app_class, app_catalog
+    from .rostests import NETWORK_CASES
+
+    links = {}
+    for line in manifest.splitlines():
+        digest, _, name = line.partition("  ")
+        record = published.get(name + ":" + digest)
+        if not record:
+            continue
+        commit, lines = record["commit"], record["lines"]
+
+        def add(node, function):
+            number = lines.get(function)
+            if type(number) is int:
+                path = record["path"]
+                url = f"https://github.com/encodedpr/{record['repo']}/blob/{commit}/{path}#L{number}"
+                links[node] = dict(path=path, line=number, function=function, revision=commit, url=url)
+
+        if name.startswith("tests/test_"):
+            for func in lines:
+                if func.startswith("test_"):
+                    cls = {"test_copy_file": "TestClipboard::", "test_SaveScreenShot": "TestPaint::"}
+                    add(f"{name}::{cls.get(func, '') if name == 'tests/test_ahk.py' else ''}{func}", func)
+        elif name.endswith(".c"):
+            for case in NETWORK_CASES:
+                func = "rewind_connectex" if case.startswith("CORE_17174") else "rewind_udp"
+                add(f"tests/test_rostests.py::Test_rewind_network::test_{case}", func)
+        else:
+            for key, func in lines.items():
+                if isinstance(func, str) and "/" in key:
+                    suite, label = key.rsplit("/", 1)
+                    method = re.sub(r"\W+", "_", label)
+                    add(f"tests/test_ahk.py::{app_class(suite)}::test_{method}", func)
+            if "install" in lines:
+                for suite, info in app_catalog().items():
+                    if "1.install" in info["cases"]:
+                        add(f"tests/test_ahk.py::{app_class(suite)}::test_1_install", "install")
+    return links
+
+
+def job_sources(root, mirror, build, job, sha, arch):
+    """Build the per-job lookup on the worker. The viewer never runs Git."""
+    from .job_control import node, catalogs
+
+    status = root / "status"
+    path = status / "public-tests.json"
+    links = public_entries((status / (job + ".source.sha256")).read_text(),
+                           json.loads(path.read_bytes()) if path.is_file() else {})
+    index = catalogs([{"path": str(build)}])
+    digest = index["versions"].get(sha + "/" + arch)
+    target = "reactos-amd64" if arch == "amd64" else "reactos"
+    rows = [dict(command=case.replace(":", " "), nodeid=node(case), reactos_commit=sha,
+                 target=target, native_selected=True) for case in index["lists"].get(digest, [])]
+    annotate_sources(rows, mirror)
+    for row in rows:
+        if src := row.get("test_source"):
+            links[row["nodeid"]] = dict(src, commit=sha)
+    return json.dumps(links, separators=(",", ":")).encode()
