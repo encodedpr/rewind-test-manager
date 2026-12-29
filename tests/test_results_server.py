@@ -20,10 +20,12 @@ def viewer(tmp_path):
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
 
-        def request(path, *, host=None, method="GET", encoding=None):
+        def request(path, *, host=None, method="GET", encoding=None, fetch=None):
             conn = HTTPConnection(address, port, timeout=3)
             try:
                 headers = {} if host is None else {"Host": host}
+                if fetch:
+                    headers.update(fetch)
                 if encoding:
                     headers["Accept-Encoding"] = encoding
                 conn.request(method, path, headers=headers)
@@ -399,6 +401,20 @@ def test_report_links_and_private_artifacts(viewer, tmp_path):
         assert viewer(path)[0] == 404
     (tmp_path / "run-one/workers.json").hardlink_to(tmp_path / "run-one/secret.json")
     assert viewer("/run-one/workers.json")[0] == 404
+
+
+def test_external_navigation_to_public_html(viewer, tmp_path):
+    folder = tmp_path / "run-sample"
+    folder.mkdir()
+    (folder / "case-0001.html").write_text("<p>Result</p>")
+    navigation = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+    for path in ("/", "/index.html?view=runs", "/run-sample/case-0001.html"):
+        assert viewer(path, fetch=navigation)[0] == 200
+    for path in ("/admin/", "/api/runs", "/api/jobs", "/run-sample/summary.json"):
+        assert viewer(path, fetch=navigation)[0] == 403
+    for field, value in (("Sec-Fetch-Mode", "cors"), ("Sec-Fetch-Dest", "iframe")):
+        assert viewer("/", fetch={**navigation, field: value})[0] == 403
+    assert viewer("/", host="other.invalid", fetch=navigation)[0] == 403
 
 
 def test_history_one_job_from_live_sessions_through_merge(viewer, tmp_path):

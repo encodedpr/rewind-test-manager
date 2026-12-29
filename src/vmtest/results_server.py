@@ -329,11 +329,17 @@ def make_server(root: Path, port=8765, *, queue=None, key=None, repository=None,
             self.end_headers()
 
         def do_GET(self):
-            if (self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
-                    or self.headers.get("Sec-Fetch-Site") == "cross-site"):
-                self.send_error(403)
-                return
+            if self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]:
+                return self.send_error(403)
             path = unquote(self.path.partition("?")[0])
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                # External links may open public pages, never embeds, API data or settings.
+                public = (path in ("/", "/index.html")
+                          or path.startswith("/workers") and worker_view.ROUTE.fullmatch(path)
+                          or path.endswith(".html") and _REPORT.fullmatch(path.removeprefix("/")))
+                if (not public or self.headers.get("Sec-Fetch-Mode") != "navigate"
+                        or self.headers.get("Sec-Fetch-Dest") != "document"):
+                    return self.send_error(403)
             if self.path == "/admin/" and admin_enabled():
                 return self._text(admin.page())
             if path in ("/", "/index.html"):
