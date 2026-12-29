@@ -368,9 +368,9 @@ _BODY = """
 </div>
 <section id="history">
 <h2>Run history</h2>
-<p class="compare">Newest first, in UTC. Counts reflect the filters. Open a date for the full report.</p>
+<p class="compare">Newest first, in UTC. Wall time excludes the queue. Total work sums guest test times and any new build, counting parallel work separately.</p>
 <div class="listing"><table aria-label="Run history">
-<thead><tr><th>Started (UTC) / Commit</th><th>OS / Profile</th><th>Modules</th><th>Results</th><th>Time taken</th><th>Compare</th></tr></thead>
+<thead><tr><th>Started (UTC) / Commit</th><th>OS / Profile</th><th>Modules</th><th>Results</th><th>Job timing</th><th>Compare</th></tr></thead>
 <tbody id="list"></tbody></table></div>
 </section>
 <section id="comparison" hidden>
@@ -397,6 +397,19 @@ function indexRuns(){
   }
 }
 indexRuns();
+const jobTimes=new Map();
+function clock(t){
+  if(t==null)return '—';
+  if(t<60)return fmt(t);
+  return (t>=3600?Math.floor(t/3600)+'h ':'')+Math.floor(t%3600/60)+'m '+Math.floor(t%60)+'s';
+}
+function showTimes(td){
+  const job=jobTimes.get(td.dataset.job);
+  if(!job||job.elapsed_s==null)return;
+  td.replaceChildren('Wall time '+clock(job.elapsed_s),element('small','Total work '+clock(job.work_s)),
+                     element('small','Queue wait '+clock(job.queue_s)));
+  if(td.dataset.filtered)td.append(element('small','Selected tests '+td.dataset.filtered));
+}
 const fmt=t=>t==null?'—':t>=1?t.toFixed(2)+' s':(1000*t).toFixed(1)+' ms';
 const started=r=>r.start.slice(0,19).replace('T',' ');
 const unique=items=>[...new Set(items)];
@@ -559,9 +572,14 @@ function renderList(visible){
     const rate=single?single.rate:rows.length===run.cases.length?run.rate:null;
     if(rate)result.append(element('small',checksLabel(single,rate),'checks'));
     const measured=rows.filter(c=>c.time!=null);
-    const elapsed=cell(tr,measured.length?fmt(measured.reduce((n,c)=>n+c.time,0)):'—','num');
-    if(run.status==='running')elapsed.textContent='In progress';
-    else elapsed.append(element('small','Run · '+fmt(run.time)));
+    const sum=measured.length?clock(measured.reduce((n,c)=>n+c.time,0)):'—';
+    const elapsed=cell(tr,run.status==='running'?'In progress':'Test wall time '+clock(run.time),'num');
+    if(measured.length)elapsed.append(element('small','Test work '+sum));
+    if(run.job){
+      elapsed.dataset.job=run.job;
+      if(rows.length!==run.cases.length&&measured.length)elapsed.dataset.filtered=sum;
+      showTimes(elapsed);
+    }
     if(run.status==='running'){
       cell(tr,link(folder+'/progress.html','Live progress'));
       list.append(tr);
@@ -684,6 +702,9 @@ if(location.protocol==='http:'||location.protocol==='https:'){
   refreshLive();
 }
 function activity(items){
+  jobTimes.clear();
+  for(const job of items)jobTimes.set(job.id,job);
+  $('list').querySelectorAll('td[data-job]').forEach(showTimes);
   $('jobs').hidden=false;
   const box=$('activity');
   if(box.contains(document.activeElement))return;
@@ -693,10 +714,11 @@ function activity(items){
     const row=element('p',job.received.slice(0,19).replace('T',' ')+' UTC · '+job.branch+' · ');
     row.append(link('#commit='+job.sha,job.sha.slice(0,12)),' · ',link('/workers/'+job.id,job.stage));
     if(job.build){
-      row.append(' · '+(job.build.reused?'Reused build ':'Build ')+fmt(job.build.duration_s));
+      row.append(' · '+(job.build.reused?'Reused build ':'Build ')+clock(job.build.duration_s));
       if(job.build.log)row.append(' · ',link(job.build.log,'Build log'));
-      if(job.work_s!=null)row.append(' · Total work '+fmt(job.work_s));
     }
+    row.append(' · Queue wait '+clock(job.queue_s));
+    if(job.started)row.append(' · Wall time '+clock(job.elapsed_s)+' · Total work '+clock(job.work_s));
     box.append(row);
     for(const test of job.live||[]){
       const line=element('p','');

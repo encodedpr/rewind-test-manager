@@ -132,7 +132,7 @@ def test_manual_batch_visible_without_signed_push(tmp_path):
     assert not list(queue.iterdir())
 
 
-def test_build_time_counts_reused_work_once_and_excludes_idle_gaps(tmp_path):
+def test_job_wall_queue_and_parallel_work_exclude_reused_builds(tmp_path):
     from vmtest.worker_view import jobs, build_log
     queue = tmp_path / "queue"
     queue.mkdir()
@@ -156,6 +156,19 @@ def test_build_time_counts_reused_work_once_and_excludes_idle_gaps(tmp_path):
         (status / (key + ".txt")).write_text("Finished")
         (status / (key + ".jsonl")).write_text("".join(
             json.dumps(dict(stage=stage, utc=at(t)))+"\n" for stage, t in events))
+        batch = tmp_path / ("run-global-isolated-" + key[:8])
+        batch.mkdir()
+        state = batch / "run-worker.state"
+        state.write_text(json.dumps(dict(job=key, entries={
+            "1": dict(target="reactos", start=10, end=230),
+            "2": dict(target="reactos", start=10, end=260),
+            "3": dict(target="host", start=15, end=300),
+            "4": dict(target="reactos", start=42)})))
+        live = jobs(tmp_path, queue, "org/os", key)
+        assert live["guest_s"] == 470
+        (batch / "summary.json").write_text(json.dumps(dict(cases=[
+            dict(job_id=key, target=target, duration_s=10, worker_duration_s=duration, outcome="passed")
+            for target, duration in [("reactos", 220), ("reactos", 250), ("host", 900)]])))
         result = jobs(tmp_path, queue, "org/os", key)
         assert result["build"]["duration_s"] == 300
         assert result["build"]["reused"] == (folder == manual)
@@ -163,7 +176,9 @@ def test_build_time_counts_reused_work_once_and_excludes_idle_gaps(tmp_path):
         assert build_log(queue, "org/os", key).read_text() == "compiler output"
         assert build_log(queue, "other/os", key) is None
         assert result["elapsed_s"] == (300 if folder == manual else 600)
-        assert result["work_s"] == 600
+        assert result["queue_s"] == (360 if folder == manual else 60)
+        assert result["guest_s"] == 470
+        assert result["work_s"] == (470 if folder == manual else 770)
     (status / (key + ".build.json")).write_text(json.dumps(dict(sha="d"*40, attempts=[])))
     assert "build" not in jobs(tmp_path, queue, "org/os", key)
     assert build_log(queue, "org/os", key) is None

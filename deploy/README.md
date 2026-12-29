@@ -32,7 +32,7 @@ done
 mv status/installed.sha256.new status/installed.sha256
 ```
 
-Each test job verifies the installed files against this manifest and uses a read-only copy under its own temporary directory for pytest and the final merge. A viewer deployment cannot change that copy. Cleanup removes it with the scratch disks. The job's `status/<job>.source.sha256` records the files used. Use the build log for compiler output and **Total work** for elapsed processing plus any reused build time.
+Each test job verifies the installed files against this manifest and uses a read-only copy under its own temporary directory for pytest and the final merge. A viewer deployment cannot change that copy. Cleanup removes it with the scratch disks. The job's `status/<job>.source.sha256` records the files used. Use the build log for compiler output and **Wall time** for elapsed processing.
 
 Use the same non-root account for the worker and viewer. Set the following variables in the trusted host environment.
 
@@ -133,7 +133,7 @@ The worker labels each build and test container with the job ID. It removes thos
 
 The worker records compiler and packaging output, including standard error, in `status/<job-id>.build.log`. The authenticated Build log link streams that file as plain text. Fetch, host and test runner logs remain private. Keep credentials out of build output.
 
-Time taken measures the worker interval from the first stage to completion. Total work includes that interval plus any recorded build time for reused media. A build inside the worker interval is counted once. For a prepared job, verify the ISO digest and revision before attaching its build log. Store the matching `sha` and an `attempts` array in `status/<job-id>.build.json`. Each attempt records UTC `started` and `ended` timestamps and its `outcome`. Only the recorded intervals contribute to reused build time. Idle gaps between attempts are excluded.
+**Queue wait** spans receipt to job start. **Wall time** spans the first job stage to completion. **Total work** adds the current build once to the sum of completed guest case times. Parallel cases overlap, so work may exceed wall time. This measure excludes host tests and previously built media. Live guest times are provisional until the summary is published. For a prepared job, verify the ISO digest and revision before attaching its build log. Store the matching `sha` and an `attempts` array in `status/<job-id>.build.json`. Each attempt records UTC `started` and `ended` timestamps and its `outcome`. Only the recorded intervals contribute to reused build time. Idle gaps between attempts are excluded.
 
 ### Retry failed native tests
 

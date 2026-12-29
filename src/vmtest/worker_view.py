@@ -2,10 +2,13 @@
 
 import json
 import re
+from collections import Counter
+from functools import lru_cache
+from math import isfinite
 from datetime import datetime, timezone
 
 from .history import _local
-from .html_report import _page
+from .html_report import _page, case_seconds
 from .live import case_debug
 
 
@@ -166,13 +169,52 @@ def build_lines(stream):
             yield line
 
 
-def _timing(job, timeline, status, manual):
+@lru_cache(maxsize=512)
+def _guest_seconds(path, version):
+    """Keep only totals between polls. The file identity invalidates replaced reports."""
+    data = json.loads(path.read_bytes())
+    totals = Counter()
+    if path.suffix == ".state":
+        for entry in data["entries"].values():
+            if entry.get("target") in (None, "host", "unselected") or "end" not in entry:
+                continue
+            duration = entry["end"] - entry["start"]
+            if isfinite(duration) and duration >= 0:
+                totals[data["job"]] += duration
+    else:
+        for case in data["cases"]:
+            if case.get("job_id") and case.get("target") not in (None, "host", "unselected"):
+                totals[case["job_id"]] += case_seconds(case) or 0
+    return totals
+
+
+def _guest_work(root):
+    totals = Counter()
+    for folder in root.glob("run-global-*"):
+        if not re.fullmatch(r"run-global-[a-zA-Z0-9_-]+", folder.name):
+            continue
+        # Use the final case times instead of adding the live sessions a second time.
+        report = _safe(root, folder.name + "/summary.json")
+        for path in [report] if report else folder.glob("run-*.state"):
+            if not _safe(root, path.relative_to(root)):
+                continue
+            try:
+                s = path.stat()
+                totals.update(_guest_seconds(path, (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)))
+            except (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError):
+                continue
+    return totals
+
+
+def _timing(job, timeline, status, manual, guest_s):
     now = datetime.now(timezone.utc).isoformat()
     def seconds(start, end):
         return max(0, (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds())
 
+    job["queue_s"] = seconds(job["received"], job["started"] or now)
     if job["started"]:
-        job["work_s"] = job["elapsed_s"] = seconds(job["started"], job.get("ended", now))
+        job["elapsed_s"] = seconds(job["started"], job.get("ended", now))
+        job["guest_s"] = job["work_s"] = guest_s
     key = job["id"]
     if manual:
         attempts = _attempts(status, key, job["sha"])
@@ -185,8 +227,7 @@ def _timing(job, timeline, status, manual):
     job["build"] = dict(duration_s=duration, reused=manual, attempts=attempts)
     if _safe(status, key + ".build.log"):
         job["build"]["log"] = f"/api/jobs/{key}/build.log"
-    if manual and job["started"]:
-        # A normal build is already inside the worker interval.
+    if not manual and job["started"]:
         job["work_s"] += duration
 
 
@@ -233,6 +274,7 @@ def jobs(root, queue, repository, job_id=None, worker=None, case=None):
         return None
     rows = []
     settings = _vm_settings(root)
+    work = _guest_work(root)
     for path, record in _receipts(queue, repository, job_id):
         job = {k: record[k] for k in ("received", "repository", "branch", "sha")}
         if path.stem in settings:
@@ -249,7 +291,7 @@ def jobs(root, queue, repository, job_id=None, worker=None, case=None):
             job.update(profile=record["profile"], selected=len(record.get("nodes") or []) + len(record.get("app_nodes") or []),
                        scope="Python Apps" if record.get("apps_only") else "Custom" if record.get("custom") else "Target defaults",
                        action=record["action"])
-        _timing(job, timeline, status, path.parent == status / "manual")
+        _timing(job, timeline, status, path.parent == status / "manual", work[path.stem])
         if job_id:
             matches = sorted(_workers(root, job_id, worker, case), key=lambda w: w["started"], reverse=True)
             if worker:
@@ -299,7 +341,7 @@ font:13px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;border-rad
 #rows td{padding:12px 8px}#rows td:first-child{overflow-wrap:anywhere;white-space:normal;width:auto}
 #state{font-size:13px;color:var(--muted)}.live{color:var(--green);font-weight:650}
 #rows section{overflow:auto}#rows th{position:static}
-@media(max-width:740px){#rows td{padding:6px}#rows td:last-child:before{content:'Time taken · '}}
+@media(max-width:740px){#rows td{padding:6px}}
 """
 
 _SCRIPT = r"""
@@ -308,7 +350,8 @@ const el=(tag,text,cls='')=>{const e=document.createElement(tag);e.textContent=t
 const link=(href,text)=>{const a=el('a',text);a.href=href;return a};
 const stamp=t=>t.slice(0,19).replace('T',' ')+' UTC';
 const duration=s=>{
-  if(!(s>=0))return '—';
+  if(s==null||!(s>=0))return '—';
+  if(s>=3600)return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m '+Math.floor(s%60)+'s';
   return s<60?s.toFixed(2)+' s':Math.floor(s/60)+'m '+Math.floor(s%60)+'s';
 };
 const age=r=>duration((Date.parse(r.ended||new Date().toISOString())-Date.parse(r.started||r.received))/1000);
@@ -337,12 +380,12 @@ function render(data){
     const queued=data.filter(j=>j.stage==='Queued').reverse();
     for(const [label,list] of [['Active builds',data.filter(active)],['Queued builds',queued],
                               ['Completed builds',data.filter(j=>!active(j)&&j.stage!=='Queued')]]){
-      table(rows,label,['Branch','Commit','Status','VM settings','Max workers','Received','Build','Log',list===queued?'Waiting':'Total work'],list.map(j=>[
+      table(rows,label,['Branch','Commit','Status','VM settings','Max workers','Received','Build','Log','Queue wait','Wall time','Total work'],list.map(j=>[
         link('/workers/'+j.id,j.branch),j.sha.slice(0,12),active(j)?live(j.stage):j.stage,
         hardware(j.vm),j.vm?.max_parallel??'\u2014',stamp(j.received),j.build?duration(j.build.duration_s)+(j.build.reused?' reused':''):'—',
-        buildLog(j),j.started?duration(j.work_s):age(j)]));
+        buildLog(j),duration(j.queue_s),duration(j.elapsed_s),duration(j.work_s)]));
     }
-    info.textContent='Queue order is oldest first. Queued time measures the wait since the push.';
+    info.textContent='Wall time runs from job start to finish. Total work adds a new build once and sums guest test times, including overlap. Queue wait is separate.';
   }else{
     const j=data.job||data, base='/workers/'+j.id;
     const worker=data.worker, current=data.console;
@@ -367,10 +410,10 @@ function render(data){
         if($('follow').checked)$('output').scrollTop=$('output').scrollHeight;
       }
     }else{
-      info.append('Time taken '+age(j));
+      info.append('Queue wait '+duration(j.queue_s));
+      if(j.started)info.append(' · Wall time '+duration(j.elapsed_s)+' · Total work '+duration(j.work_s));
       if(j.build){
         info.append(' · '+(j.build.reused?'Reused build ':'Build included ')+duration(j.build.duration_s));
-        if(j.build.reused)info.append(' · Total work '+duration(j.work_s));
         if(j.build.log)info.append(' · ',buildLog(j));
       }
       info.append(' · ',link('/#commit='+j.sha,'Test runs for this commit'));
@@ -386,7 +429,8 @@ function render(data){
           if(p.stage.startsWith('Finished')||p.stage.endsWith('failed'))return;
           history.push([p.stage,stamp(p.utc),age({started:p.utc,ended:data.timeline[i+1]?.utc||j.ended})]);
         });
-        if(j.build)history.push(['Total work',j.build.log?buildLog(j):'',duration(j.work_s)]);
+        if(j.started)history.push(['Wall time',stamp(j.started),duration(j.elapsed_s)],
+          ['Guest test times summed','',duration(j.guest_s)],['Total work',j.build?.log?buildLog(j):'',duration(j.work_s)]);
         table(rows,'Build history',['Stage','Started','Time taken'],history);
       }
       const tests=(worker?[data]:data.workers).flatMap(w=>w.tests.map(c=>({...c,worker:w.worker})));
